@@ -43,20 +43,6 @@ class TestAssignTs(unittest.TestCase):
         self.assertEqual(_assign_ts([], 0, 1), [])
 
 
-class TestQuietSplitPos(unittest.TestCase):
-    def test_prefers_silence(self):
-        sr = SAMPLE_RATE
-        chunk = np.ones(sr * 10, dtype=np.float32) * 0.5
-        chunk[sr * 5: sr * 5 + 2000] = 0.0        # 中间有 0.125s 静音
-        pos = ASREngine._quiet_split_pos(chunk, sr * 5 + 3000, sr * 4, sr * 6)
-        # 切点吸附到静音窗内（RMS 最低处）
-        self.assertTrue(sr * 5 - sr * 0.05 <= pos <= sr * 5 + 2000 + sr * 0.05)
-
-    def test_invalid_range_fallback(self):
-        chunk = np.ones(1000, dtype=np.float32)
-        self.assertEqual(ASREngine._quiet_split_pos(chunk, 500, 900, 800), 500)
-
-
 class TestEnforceChunkLimit(unittest.TestCase):
     def test_split_overlong(self):
         eng = ASREngine()

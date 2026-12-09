@@ -213,11 +213,28 @@ _SHA256_MANIFEST: dict[str, str] = {
         "d76ce68f71a241356d74f9148ad0dc29a0a92c00647bc27f5d166fbae8f78bf4",
     "cstr/qwen3-forced-aligner-0.6b-GGUF/qwen3-forced-aligner-0.6b-q8_0.gguf":
         "539df5dd0fe1721e378ac13bfac9a26b1260dafb62d892c518c1f21244762636",
+    "cstr/qwen3-forced-aligner-0.6b-GGUF/qwen3-forced-aligner-0.6b-f16.gguf":
+        "35bd243939212f675652d36de061bedf09daee9a7af2a866f47e57be148a8578",
+    # Cohere Transcribe 2 GGUF（--backend cohere_v2，需核心 0.8.57+）
+    "cstr/cohere-transcribe-2.0-GGUF/cohere-transcribe-2-q4_k.gguf":
+        "1d20179c4e6a1025b88be8b688e0fd3889064d81e78ba035c5dc9d1e1a722960",
+    "cstr/cohere-transcribe-2.0-GGUF/cohere-transcribe-2-q8_0.gguf":
+        "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
+    "cstr/cohere-transcribe-2.0-GGUF/cohere-transcribe-2-f16.gguf":
+        "2b15a870c4db0a3777143ecb8679b48d27b3aed22b66b4b49a7371444a8f511a",
+    "cstr/cohere-transcribe-2.0-nano-GGUF/cohere-transcribe-2-nano-q4_k.gguf":
+        "8371a9b6f043166d2775094de78bf070f949959abb5739be247c5300b8deb3b6",
+    "cstr/cohere-transcribe-2.0-nano-GGUF/cohere-transcribe-2-nano-q8_0.gguf":
+        "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+    "cstr/cohere-transcribe-2.0-nano-GGUF/cohere-transcribe-2-nano-f16.gguf":
+        "c3dca05556a881d37d9af2aeeb0b0fe90b2c11be9fda668369522524887f824c",
     # Qwen3-ASR-1.7B GGUF（通用 / 日语动漫）
     "cstr/qwen3-asr-1.7b-GGUF/qwen3-asr-1.7b-q4_k.gguf":
-        "ec197cef7ccc589fdcae1becc3f4a3de119d0a41e790b898b519b1a048dad8d4",
+        "c63ddb13133829495c8317f5135b2b3a81dd5e4c5f9e3691f5e18c1b87ed8626",
     "cstr/qwen3-asr-1.7b-GGUF/qwen3-asr-1.7b-q8_0.gguf":
         "9851ab996591a2d0cb0efb216002764b509c86bd40c95e613d7b65b8e69c8a6e",
+    "cstr/qwen3-asr-1.7b-GGUF/qwen3-asr-1.7b-f16.gguf":
+        "ac6c58f9cb0f2bb22290319cde01b0e25a2c1f1ee69aa2f1a9265f29a8bfc9d7",
     "cstr/qwen3-asr-1.7b-ja-anime-GGUF/qwen3-asr-1.7b-ja-anime-q4_k.gguf":
         "da00cec556885a60d47234b4def0dbdd08394df4d4df13866d7cd9726c23ccd9",
     "cstr/qwen3-asr-1.7b-ja-anime-GGUF/qwen3-asr-1.7b-ja-anime-q8_0.gguf":
@@ -766,8 +783,8 @@ def detect_hardware() -> dict:
        "has_discrete": bool,
        "error": str | None}
     """
-    info = {"gpus": [], "vendors": [], "nvidia_driver": None,
-            "has_discrete": False, "error": None}
+    info: dict = {"gpus": [], "vendors": [], "nvidia_driver": None,
+                  "has_discrete": False, "error": None}
     if _sys.platform == "linux":
         return _detect_hardware_linux(info)
     if _sys.platform != "win32":
@@ -1049,7 +1066,10 @@ def _download_crispasr_core_locked(crispasr_dir: Path, progress_cb=None,
                 f"下载核心…  {done/1_048_576:.0f} / {total_b/1_048_576:.0f} MB",
             )
 
-    with tempfile.TemporaryDirectory() as td:
+    # ignore_cleanup_errors：Windows 杀软常对刚写完的 zip 短暂加锁，退出清理
+    # unlink 会偶发 PermissionError——不能因此让已完成的安装整个报错（临时档
+    # 留在 %TEMP% 由系统清理，代价远小于安装失败）。
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         zpath = Path(td) / meta["zip"]
         # GitHub Release 无官方哈希 → TOFU pin 存核心目录，同 URL 重下
         # 必须吻合首次记录（防 zip 被静默替换）
@@ -1166,14 +1186,20 @@ _ALIGNER_GGUF_FILES = {
     "q4": "qwen3-forced-aligner-0.6b-q4_k.gguf",   # 轻量 ~529 MB
     "q5": "qwen3-forced-aligner-0.6b-q5_0.gguf",   # 标准 ~643 MB
     "q8": "qwen3-forced-aligner-0.6b-q8_0.gguf",   # 精确 ~986 MB
+    "f16": "qwen3-forced-aligner-0.6b-f16.gguf",   # 全精度（参考档）~1.84 GB
 }
+# 上游权重的全精度档只有 F16、无 BF16 GGUF（上游 BF16 checkpoint 转 GGUF 后
+# 即以 F16 存储与加载，数值等效）——设置里选 bf16 时落到同一份 f16 档。
+_ALIGNER_GGUF_ALIASES = {"bf16": "f16"}
 # 对齐（CTC）对量化不敏感，标准 q5 即足够精确，默认用之。
 _ALIGNER_GGUF_DEFAULT = "q5"
 
 
 def aligner_gguf_filename(quant: str = _ALIGNER_GGUF_DEFAULT) -> str:
-    """量化代码（q4/q5/q8）→ qwen3 ForcedAligner GGUF 文件名（未知时返回 q5）。"""
-    return _ALIGNER_GGUF_FILES.get(quant, _ALIGNER_GGUF_FILES[_ALIGNER_GGUF_DEFAULT])
+    """量化代码（q4/q5/q8/f16，bf16 视同 f16）→ ForcedAligner GGUF 文件名
+    （未知时返回 q5）。"""
+    key = _ALIGNER_GGUF_ALIASES.get(quant, quant)
+    return _ALIGNER_GGUF_FILES.get(key, _ALIGNER_GGUF_FILES[_ALIGNER_GGUF_DEFAULT])
 
 
 def quick_check_aligner_gguf(model_dir: Path,
@@ -1242,6 +1268,7 @@ _QWEN3_ASR_GGUF_BASE = f"https://huggingface.co/{_QWEN3_ASR_GGUF_REPO}/resolve/m
 _QWEN3_ASR_GGUF_FILES = {
     "q4": "qwen3-asr-1.7b-q4_k.gguf",   # 轻量
     "q8": "qwen3-asr-1.7b-q8_0.gguf",   # 精确
+    "f16": "qwen3-asr-1.7b-f16.gguf",   # 全精度（参考档）~4.38 GB
 }
 _QWEN3_ASR_GGUF_DEFAULT = "q8"
 
@@ -1336,6 +1363,85 @@ def download_qwen3_asr_ja_gguf(model_dir: Path,
             )
 
     _download_file(f"{_QWEN3_ASR_JA_GGUF_BASE}/{fname}", dest, progress_cb=_cb)
+    if progress_cb:
+        progress_cb(1.0, f"✅ {fname}")
+
+
+# ── Cohere Transcribe 2 GGUF（crispasr --backend cohere_v2，需核心 0.8.57+）──
+# CohereLabs/cohere-transcribe-2.0（2.15B）与 -2.0-nano（0.45B）的 GGUF 转换，
+# 同作者(cstr)上传。conformer 编码器 + LLM 解码器，14 语（含中文）＋原生
+# word timestamps（10ms，模型自带 timestamp heads，各量化档中保持全精度）。
+# ⚠ 不支持流式：录音实时模式走常驻 server 的逐段 HTTP POST，仍可用。
+# 存放位置：模型目录（ov_models/），与 Qwen GGUF 同层。crisp_engine 依文件名
+# 含 "cohere" 推断 --backend cohere_v2。
+_COHERE_V2_GGUF_REPOS = {
+    "cohere2":      "cstr/cohere-transcribe-2.0-GGUF",
+    "cohere2-nano": "cstr/cohere-transcribe-2.0-nano-GGUF",
+}
+_COHERE_V2_GGUF_FILES = {
+    "cohere2": {
+        "q4":  "cohere-transcribe-2-q4_k.gguf",    # 轻量 ~1.25 GB
+        "q8":  "cohere-transcribe-2-q8_0.gguf",    # 推荐 ~2.3 GB
+        "f16": "cohere-transcribe-2-f16.gguf",     # 全精度 ~4.3 GB
+    },
+    "cohere2-nano": {
+        "q4":  "cohere-transcribe-2-nano-q4_k.gguf",   # 轻量 ~284 MB
+        "q8":  "cohere-transcribe-2-nano-q8_0.gguf",   # 推荐 ~504 MB
+        "f16": "cohere-transcribe-2-nano-f16.gguf",    # 全精度 ~919 MB
+    },
+}
+# 上游 README 推荐档：Q8_0 基本无损（对标 5010 段基准 WER 与 fp32 持平）。
+_COHERE_V2_GGUF_DEFAULT = "q8"
+
+
+def cohere2_gguf_filename(model: str = "cohere2",
+                          quant: str = _COHERE_V2_GGUF_DEFAULT) -> str:
+    """(模型代码 cohere2/cohere2-nano, 量化 q4/q8/f16) → GGUF 文件名（未知回 q8）。"""
+    files = _COHERE_V2_GGUF_FILES.get(model) or _COHERE_V2_GGUF_FILES["cohere2"]
+    return files.get(quant, files[_COHERE_V2_GGUF_DEFAULT])
+
+
+def _cohere2_repo(model: str) -> str:
+    return _COHERE_V2_GGUF_REPOS.get(model, _COHERE_V2_GGUF_REPOS["cohere2"])
+
+
+def quick_check_cohere2_gguf(model_dir: Path, model: str = "cohere2",
+                             quant: str = _COHERE_V2_GGUF_DEFAULT) -> bool:
+    """指定模型的 Cohere GGUF 是否存在且非残缺（大小下限同 qwen3 系）。"""
+    return _gguf_is_real(Path(model_dir) / cohere2_gguf_filename(model, quant))
+
+
+def missing_files_cohere2_gguf(model_dir: Path, model: str = "cohere2",
+                               quant: str = _COHERE_V2_GGUF_DEFAULT) -> list[str]:
+    """指定模型的 Cohere GGUF 缺了哪些（相对 model_dir）。"""
+    fname = cohere2_gguf_filename(model, quant)
+    return [] if _gguf_is_real(Path(model_dir) / fname) else [fname]
+
+
+def download_cohere2_gguf(model_dir: Path, model: str = "cohere2",
+                          quant: str = _COHERE_V2_GGUF_DEFAULT, progress_cb=None):
+    """下载指定模型／量化的 Cohere Transcribe 2 GGUF 至 model_dir。
+
+    progress_cb(pct: float, msg: str)。支持断点续传与 HF 镜像。
+    """
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    fname = cohere2_gguf_filename(model, quant)
+    dest  = model_dir / fname
+    if _gguf_is_real(dest):      # 残档不放行，落到 _download_file 断点续传补全
+        if progress_cb:
+            progress_cb(1.0, f"{fname} 已存在")
+        return
+
+    def _cb(done: int, total_b: int):
+        if progress_cb and total_b > 0:
+            progress_cb(
+                done / total_b,
+                f"下载 {fname}…  {done/1_048_576:.0f} / {total_b/1_048_576:.0f} MB",
+            )
+
+    _download_file(f"https://huggingface.co/{_cohere2_repo(model)}/resolve/main/{fname}",
+                   dest, progress_cb=_cb)
     if progress_cb:
         progress_cb(1.0, f"✅ {fname}")
 

@@ -32,8 +32,10 @@ BASE_DIR = Path(__file__).resolve().parent
 from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _WHISPER_SIZES,
                            _WHISPER_LABEL_BY_SIZE, _MODEL_CATALOG,
                            _QWEN_CASR_QUANT_LABEL, _QWEN_JA_CASR_QUANT_LABEL,
+                           _COHERE2_QUANT_LABEL, _COHERE2_NANO_QUANT_LABEL,
                            _WHISPER_MODEL_NOTES, _MODEL_NOTES, _sanitize_tag,
                            _QWEN_CASR_MODELS, _QWEN_CASR_NOTE, _qwen_casr_dl,
+                           _COHERE_CASR_MODELS, _COHERE_CASR_NOTE, _cohere2_dl,
                            _COMMON_LANGS)
 
 # ── 长音频 FFmpeg 切片转录（纯函数层拆分为 slicing.py）────────────────
@@ -341,12 +343,21 @@ class WebBackend(TranscribeService):
             # 文件名不同（由 _qwen_casr_dl 分派）。Q4/Q8 两量化，缺文件自动下载（cstr repo）。
             fname_fn, check_fn, download_fn = _qwen_casr_dl(crisp_model)
             qquant = s.get("crisp_qwen_quant", "q8")
+            gguf_label = (f"Qwen3-ASR-1.7B{_QWEN_CASR_NOTE.get(crisp_model, '')} "
+                          f"{qquant.upper()} GGUF")
+        elif crisp_model in _COHERE_CASR_MODELS:
+            # Cohere Transcribe 2 GGUF（cstr/cohere-transcribe-2.0[-nano]-GGUF；
+            # crisp_engine 依文件名含 "cohere" 推断 --backend cohere_v2，需核心
+            # 0.8.57+ —— 加速器在上方按最新 release 下载，已覆盖）。Q4/Q8/F16 三档。
+            fname_fn, check_fn, download_fn = _cohere2_dl(crisp_model)
+            qquant = s.get("crisp_cohere_quant", "q8")
+            gguf_label = (f"Cohere Transcribe{_COHERE_CASR_NOTE.get(crisp_model, '')} "
+                          f"{qquant.upper()} GGUF")
+        if crisp_model in _QWEN_CASR_MODELS or crisp_model in _COHERE_CASR_MODELS:
             model_path = model_dir / fname_fn(qquant)
             if not check_fn(model_dir, qquant):
-                _note = _QWEN_CASR_NOTE.get(crisp_model, "")
-                self._log_missing(f"Qwen3-ASR-1.7B{_note} {qquant.upper()} GGUF",
-                                  model_dir, [fname_fn(qquant)])
-                self._st(f"下载 Qwen3-ASR-1.7B{_note} {qquant.upper()} GGUF…")
+                self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
+                self._st(f"下载 {gguf_label}…")
                 download_fn(model_dir, qquant, progress_cb=self._dl_progress)
         else:
             # OpenAI Whisper 官方 GGML（ggerganov/whisper.cpp）：whisper 后端原生支持。
@@ -438,6 +449,10 @@ class WebBackend(TranscribeService):
                 if cm in _QWEN_CASR_MODELS:
                     _, check_fn, _ = _qwen_casr_dl(cm)
                     return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
+                if cm in _COHERE_CASR_MODELS:
+                    from downloader import quick_check_cohere2_gguf
+                    return quick_check_cohere2_gguf(model_dir, cm,
+                                                    s.get("crisp_cohere_quant", "q8"))
                 return quick_check_whisper_ggml(cd, s.get("whisper_size", "base"))
         except Exception:
             traceback.print_exc()
@@ -465,6 +480,10 @@ class WebBackend(TranscribeService):
                 if cm in _QWEN_CASR_MODELS:
                     _, check_fn, _ = _qwen_casr_dl(cm)
                     return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
+                if cm in _COHERE_CASR_MODELS:
+                    from downloader import quick_check_cohere2_gguf
+                    return quick_check_cohere2_gguf(model_dir, cm,
+                                                    s.get("crisp_cohere_quant", "q8"))
                 return quick_check_whisper_ggml(cd, s.get("whisper_size", "base"))
         except Exception:
             traceback.print_exc()
@@ -509,6 +528,10 @@ class WebBackend(TranscribeService):
                     if cm == "qwen3-ja"
                     else missing_files_qwen3_asr_gguf(model_dir, quant))
             detail["missing"] = miss
+        elif cm in _COHERE_CASR_MODELS:
+            from downloader import missing_files_cohere2_gguf
+            detail["missing"] = missing_files_cohere2_gguf(
+                model_dir, cm, s.get("crisp_cohere_quant", "q8"))
         else:
             detail["missingCrispasr"] = missing_files_whisper_ggml(
                 cd, s.get("whisper_size", "base"))
@@ -518,7 +541,8 @@ class WebBackend(TranscribeService):
         """机器上是否已有任一可用模型（任一核心任一量化）。供首启页面决策。"""
         try:
             from downloader import (quick_check, quick_check_1p7b, quick_check_whisper_ggml,
-                                    quick_check_qwen3_asr_gguf, quick_check_qwen3_asr_ja_gguf)
+                                    quick_check_qwen3_asr_gguf, quick_check_qwen3_asr_ja_gguf,
+                                    quick_check_cohere2_gguf)
             model_dir = self._model_dir()
             crispasr_dir = self._crispasr_dir()
             if quick_check(model_dir) or quick_check_1p7b(model_dir):
@@ -526,9 +550,13 @@ class WebBackend(TranscribeService):
             for q in ("base", "small", "medium", "large", "turbo"):
                 if quick_check_whisper_ggml(crispasr_dir, q):
                     return True
-            for q in ("q4", "q8"):
+            for q in ("q4", "q8", "f16"):
                 if quick_check_qwen3_asr_gguf(model_dir, q) or quick_check_qwen3_asr_ja_gguf(model_dir, q):
                     return True
+            for cm in _COHERE_CASR_MODELS:
+                for q in ("q4", "q8", "f16"):
+                    if quick_check_cohere2_gguf(model_dir, cm, q):
+                        return True
             # 旧版遗留的 chatllm ASR .bin（无对应核心，仅作「已有模型」判定）
             if (model_dir / "qwen3-asr-1.7b.bin").exists():
                 return True
@@ -878,6 +906,8 @@ class WebBackend(TranscribeService):
             cm = s.get("crisp_model", "whisper")
             if cm == "whisper":
                 extra = s.get("whisper_size", "base")
+            elif cm in _COHERE_CASR_MODELS:
+                extra = s.get("crisp_cohere_quant", "q8")   # Cohere 量化也纳入识别
             else:
                 extra = s.get("crisp_qwen_quant", "q8")   # qwen3 量化也纳入识别
             # 加速版本也纳入识别：换 Vulkan↔CUDA 等同换核心，需重启才生效
@@ -896,6 +926,11 @@ class WebBackend(TranscribeService):
             if cm == "qwen3":
                 qq = s.get("crisp_qwen_quant", "q8")
                 return (_ENGINE_CASR, _QWEN_CASR_QUANT_LABEL.get(qq, _QWEN_CASR_QUANT_LABEL["q8"]))
+            if cm in _COHERE_CASR_MODELS:
+                qq = s.get("crisp_cohere_quant", "q8")
+                labels = (_COHERE2_NANO_QUANT_LABEL if cm == "cohere2-nano"
+                          else _COHERE2_QUANT_LABEL)
+                return (_ENGINE_CASR, labels.get(qq, labels["q8"]))
             size = s.get("whisper_size", "base")
             if size not in _WHISPER_SIZES:
                 size = "base"
@@ -1160,7 +1195,8 @@ class WebBackend(TranscribeService):
         from downloader import (quick_check, quick_check_1p7b, quick_check_aligner,
                                 quick_check_diarization, quick_check_crispasr,
                                 quick_check_whisper_ggml, quick_check_qwen3_asr_gguf,
-                                quick_check_qwen3_asr_ja_gguf, find_aligner_gguf,
+                                quick_check_qwen3_asr_ja_gguf, quick_check_cohere2_gguf,
+                                find_aligner_gguf,
                                 missing_files_aligner_gguf,
                                 crispasr_variants, _CRISPASR_VERSION)
         s = self._settings_raw()
@@ -1212,10 +1248,11 @@ class WebBackend(TranscribeService):
         core_ok = quick_check_crispasr(crispasr_dir, variant)
         whisper_size = s.get("whisper_size", "base")
         qwen_quant = s.get("crisp_qwen_quant", "q8")
+        cohere_quant = s.get("crisp_cohere_quant", "q8")
         fa_quant = s.get("crisp_fa_quant", "q5")
         crisp = {
             "label": (f"CRISPASR（{vmeta.get('short') or vmeta['label']}："
-                      f"OpenAI Whisper + Qwen）"),
+                      f"OpenAI Whisper + Qwen + Cohere）"),
             "backend": "crispasr",
             "items": [
                 item("core", (f"CrispASR {_CRISPASR_VERSION} 核心"
@@ -1231,6 +1268,12 @@ class WebBackend(TranscribeService):
                 item("qwen_ja", f"Qwen3-ASR-1.7B 日语动漫模型（{qwen_quant.upper()}）",
                      quick_check_qwen3_asr_ja_gguf(model_dir, qwen_quant),
                      "已下载", "未下载（日语增强，启用时下载）"),
+                item("cohere2", f"Cohere Transcribe 2 模型（{cohere_quant.upper()}）",
+                     quick_check_cohere2_gguf(model_dir, "cohere2", cohere_quant),
+                     "已下载", "未下载（启用时下载）"),
+                item("cohere2_nano", f"Cohere Transcribe 2 Nano 模型（{cohere_quant.upper()}）",
+                     quick_check_cohere2_gguf(model_dir, "cohere2-nano", cohere_quant),
+                     "已下载", "未下载（启用时下载）"),
                 item("fa", f"时间轴对齐 FA（aligner gguf {fa_quant.upper()}）",
                      find_aligner_gguf(model_dir, fa_quant, crispasr_dir) is not None,
                      "已下载",
@@ -1313,6 +1356,8 @@ class WebBackend(TranscribeService):
             "ffmpeg": s.get("ffmpeg_path", ""),
             "theme": s.get("appearance", "light"),
             "uiLang": s.get("ui_lang", "简体中文"),
+            # FA 对齐器量化档（CrispASR 核心；q4/q5/q8/f16，bf16 视同 f16）
+            "faQuant": s.get("crisp_fa_quant", "q5"),
             # VAD 灵敏度与每段最长秒数已改任务自适应（无设置项，见 _apply_chunk_secs
             # 与 app._vad_segment_auto）；settings.json 里的旧键忽略不读。
             "modelMode": (s.get("model_mode") if s.get("model_mode") in ("basic", "advanced")
@@ -1325,9 +1370,13 @@ class WebBackend(TranscribeService):
         mapped = {}
         key_map = {"scale": "ui_scale", "format": "output_format",
                    "mirror": "hf_mirror", "ffmpeg": "ffmpeg_path", "theme": "appearance",
-                   "uiLang": "ui_lang", "modelMode": "model_mode"}
+                   "uiLang": "ui_lang", "modelMode": "model_mode",
+                   "faQuant": "crisp_fa_quant"}
         for k, v in patch.items():
             if k in key_map:
+                # FA 量化档白名单：q4/q5/q8/f16（bf16 视同 f16，见 downloader）
+                if k == "faQuant" and str(v) not in ("q4", "q5", "q8", "f16", "bf16"):
+                    continue
                 mapped[key_map[k]] = v
         # 模型下载位置：非空 → 创建目录并记绝对路径；空 → 回退默认（exe 旁 ov_models/）。
         # 变更后需重启才对新位置生效（已加载的引擎仍指向旧目录）。

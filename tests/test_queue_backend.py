@@ -188,6 +188,9 @@ class QueueBackendCase(unittest.TestCase):
         jid = self._upload("keep.wav")
         wait_until(lambda: self._state(jid) == "finished")
         wait_until(lambda: self._spool_dirs() == [])
+        # 归档完成以 _archive 登记为准（meta.json 已落盘）：spool 清空只代表
+        # 目录搬走，meta 写入在其后——重启若抢在写入前，恢复会把目录当脏档删掉
+        wait_until(lambda: jid in self.be._archive, msg="not archived")
 
         be2 = self._restart()
         jobs = {j["id"]: j for j in be2.queue_status()["jobs"]}

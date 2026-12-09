@@ -2040,6 +2040,9 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     $("#set-mirror").value = s.mirror || "";
     $("#set-ffmpeg").value = s.ffmpeg || "";
     $("#set-model-dir").value = s.modelDir || "";
+    // 时间轴对齐精度（crisp_fa_quant；未知值回默认 q5，与后端口径一致）
+    const faQ = s.faQuant || "q5";
+    if ([...$("#set-fa-quant").options].some(o => o.value === faQ)) $("#set-fa-quant").value = faQ;
     // 界面语言：菜单回填 + 套用 i18n（含目前视图标题）
     const uiLang = s.uiLang || "简体中文";
     if ([...$("#set-lang").options].some(o => o.value === uiLang)) $("#set-lang").value = uiLang;
@@ -2570,6 +2573,8 @@ export function boot() {
   });
   $("#set-mirror").addEventListener("change", e => API.setSettings({ mirror: e.target.value.trim() }));
   $("#set-ffmpeg").addEventListener("change", e => API.setSettings({ ffmpeg: e.target.value.trim() }));
+  // 时间轴对齐精度：写回 crisp_fa_quant（下次「下载并加载模型」生效）
+  $("#set-fa-quant").addEventListener("change", e => API.setSettings({ faQuant: e.target.value }));
   // FFmpeg 路径：「浏览…」原生选择文件对话框（与模型下载位置同款交互）
   $("#btn-ffmpeg-browse") && $("#btn-ffmpeg-browse").addEventListener("click", async () => {
     const res = await API.browseFile($("#set-ffmpeg").value.trim());

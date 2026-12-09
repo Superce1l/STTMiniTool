@@ -395,7 +395,7 @@
   const MOCK = {
     cancelled: false,
     status: { modelReady: true, backend: "GPU · CRISPASR（Vulkan）", device: "NVIDIA GeForce RTX", version: "webview 0.1", appName: "语音识别小工具", hasAnyModel: false, selectedReady: false },
-    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "light", uiLang: "简体中文" },
+    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "light", uiLang: "简体中文", faQuant: "q5" },
     accel: {
       ok: true, applicable: true, engine: "crispasr",
       selected: "vulkan", recommended: "vulkan",

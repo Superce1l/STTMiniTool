@@ -245,8 +245,17 @@ class TestTaskQueuePause(_QCase):
         self.assertEqual(self.q.resume(), 0)      # 被取消的不会回到队列
 
     def test_meta_and_progress_snapshot(self):
-        jid = self.q.submit(lambda ce: "x", label="job",
+        gate = threading.Event()
+
+        def hold(ce):
+            gate.wait(timeout=5)
+            return "x"
+
+        jid = self.q.submit(hold, label="job",
                             meta={"name": "clip.mp4", "size": 123})
+        # 等任务真正开跑再写进度：submit 的瞬时任务可能瞬间跑完，
+        # worker 在 started 时会把 pct/status 重置为 0（快照竞态，Linux 实录）
+        wait_until(lambda: self._states().get(jid) == "running")
         self.q.update_progress(jid, 42, "识别中")
         snap = {j["id"]: j for j in self.q.status()}[jid]
         self.assertEqual(snap["meta"]["name"], "clip.mp4")
@@ -254,6 +263,8 @@ class TestTaskQueuePause(_QCase):
         self.assertEqual(snap["pct"], 42)
         self.assertEqual(snap["status"], "识别中")
         json.dumps([snap], ensure_ascii=False)     # 仍可序列化
+        gate.set()
+        wait_until(lambda: self._states().get(jid) == "finished")
 
     def test_job_result_available_after_finish(self):
         jid = self.q.submit(lambda ce: {"segments": [1, 2]}, label="r")

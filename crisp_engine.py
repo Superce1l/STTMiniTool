@@ -119,11 +119,14 @@ def _infer_backend(model_path: Path | str) -> str:
     CrispASR 是多后端 runtime（whisper / qwen3 / parakeet …），同一支
     crispasr.exe 靠 `--backend` 切换模型架构。OpenAI Whisper GGML 属 whisper
     架构（默认，免标志）；Qwen3-ASR GGUF 文件名含 'qwen3' → 走 qwen3 后端，1.7B
-    用 'qwen3-1.7b'。判断错误时 crispasr 会自报模型不符，不致默默产生垃圾。
+    用 'qwen3-1.7b'；Cohere Transcribe 2 GGUF 文件名含 'cohere' → 走 cohere_v2
+    后端（需核心 0.8.57+）。判断错误时 crispasr 会自报模型不符，不致默默产生垃圾。
     """
     name = Path(model_path).name.lower()
     if "qwen3" in name:
         return "qwen3-1.7b" if "1.7b" in name else "qwen3"
+    if "cohere" in name:
+        return "cohere_v2"
     return "whisper"
 
 # app.py 传入的 language（如 "Chinese" / "自动检测"）→ whisper 语言代码
@@ -143,6 +146,14 @@ SUPPORTED_LANGUAGES = [
     "French", "German", "Spanish", "Portuguese", "Russian",
     "Arabic", "Thai", "Vietnamese", "Indonesian", "Malay",
 ]
+
+# cohere_v2 后端（Cohere Transcribe 2）模型自身支持的语言代码——传不支持的
+# 代码 crispasr 会直接报「language not supported by this model」（0.8.57 实测，
+# 整次转录无输出），故挂 -l 前先过滤；不在清单内的语言改走模型原生自动检测。
+_COHERE_V2_LANGS = frozenset({
+    "zh", "en", "ja", "ko", "fr", "de", "es", "pt", "ar", "vi",
+    "it", "nl", "pl", "el",
+})
 
 # 以空白分词、且分行器能以空格拼回词界的语言：whisper 挂 -sow 按词切段
 # 才安全（见 _build_cmd）。韩国语同样以空格分词（上游 2.1.0 修正），故纳入；
@@ -513,6 +524,19 @@ class CrispWhisperEngine:
     def use_aligner(self, v: bool):
         self._use_aligner = bool(v) and not getattr(self, "_fa_blocked", False)
 
+    def _lang_code(self, language: str | None) -> str | None:
+        """界面语言名 → whisper 语言代码，并按后端能力过滤。
+
+        cohere_v2 只接受模型支持的 14 语，传不支持的语言码 crispasr 直接报错
+        （整次转录无输出，0.8.57 实测）→ 改传 None 走模型原生自动检测；
+        其余后端行为不变（ Cantonese=yue 等本就只有 whisper/qwen3 语义）。
+        """
+        code = _LANG_MAP.get(language, None) if language else None
+        if (code and self._backend == "cohere_v2"
+                and code not in _COHERE_V2_LANGS):
+            return None
+        return code
+
     def __init__(self):
         self._use_aligner = False
         self._fa_blocked  = False
@@ -698,8 +722,9 @@ class CrispWhisperEngine:
         if srv is not None:
             try:
                 obj = srv.transcribe_file(audio_path, {
-                    # 语言名 → whisper 语言代码；None = 自动检测（沿用服务端设置）
-                    "language": _LANG_MAP.get(language) if language else None,
+                    # 语言名 → whisper 语言代码（含后端能力过滤，见 _lang_code）；
+                    # None = 自动检测（沿用服务端设置）
+                    "language": self._lang_code(language),
                     "prompt": ((context or "").strip()[:500] or None),
                     "response_format": "verbose_json",
                 })
@@ -786,10 +811,11 @@ class CrispWhisperEngine:
         if self._backend:
             if self._backend != "whisper" or unified_whisper:
                 cmd += ["--backend", self._backend]
-            if self._backend != "whisper":
+            if self._backend not in ("whisper", "cohere_v2"):
                 # qwen3 后端默认要用 ggml-tiny.bin 做 LID（语言识别）；找不到时
                 # crispasr 会自己联网下载，网络不通就干等 ~44 秒才继续（0.8.38/0.8.42
                 # 实测）。这里显式指到本地的 whisper ggml（base 已随包），彻底免下载。
+                # cohere_v2 语言检测是模型原生能力（probe），无需外部 LID 模型。
                 lid = _lid_model_path(self._exe.parent) if self._exe else None
                 if lid:
                     cmd += ["--lid-model", str(lid)]
@@ -806,7 +832,7 @@ class CrispWhisperEngine:
             "-of", str(out_base),         # 输出文件名（不含副文件名）
             "-np",                        # 不印多余消息
         ]
-        lang_code = _LANG_MAP.get(language, None) if language else None
+        lang_code = self._lang_code(language)
         if word_level:
             # -ml 1 → 每段一字（字符级时间轴），等价于 FA 的字级输出
             # -pp → 打印「progress = NN% (x/N slices)」，供流式解析驱动进度条

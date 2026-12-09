@@ -29,6 +29,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 _ENV_STATE_DIR = "STTMINITOOL_STATE_DIR"
 _LOCK_DIR_NAME = "locks"
@@ -123,7 +124,7 @@ class FileLock:
         self.path = Path(path)
         self.timeout = max(0.0, float(timeout))
         self.poll = max(0.01, float(poll))
-        self._f = None
+        self._f: BinaryIO | None = None    # 持有的锁文件句柄（release 置 None）
         self.unavailable = False   # True = 锁文件本身打不开（≠ 已被占用）
 
     # ── 构造器 ──────────────────────────────────────────────────────

@@ -9,12 +9,37 @@
 """
 from __future__ import annotations
 
-__version__ = "2.4.2"
+__version__ = "2.5.0"
 
 # WebView 版独立版本字符串（与 __version__ 同值）。
 # 显示于 WebView 设置页的版本徽章；保留常数名是为了不动既有引用
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
+
+# ── 2.5.0 更新汇总（新引擎模型：Cohere Transcribe 2 系列 + 对齐器/ASR 全精度档）──
+#   模型：新增 Cohere Transcribe 2（2.15B）与 Transcribe 2 Nano（0.45B）共 6 个
+#         下载选项（Q4／Q8／F16 三档量化可选），crispasr --backend cohere_v2，
+#         需核心 0.8.57+（加载时自动升级）。14 语（含中文）＋模型原生词级时间戳
+#         （10ms，timestamp heads 各量化档保持全精度）＋自动语言检测＋原生标点；
+#         中英混说识别佳。不支持流式——录音实时出字走常驻 server 逐段 POST，
+#         实测可用（9s 音频 CPU 0.47s ≈19× 实时）。语言码按模型支持清单过滤
+#         （不支持的语种如粤语/俄语降级为模型自动检测，避免 crispasr 直接报错）；
+#         cohere_v2 语言检测为模型原生能力，不再挂 --lid-model。GGUF 取自
+#         cstr/cohere-transcribe-2.0[-nano]-GGUF，SHA256 清单同步 6 个条目。
+#   模型：Qwen3-ASR-1.7B 新增 F16 全精度档（~4.38 GB）；时间轴对齐器
+#         Qwen3-ForcedAligner-0.6B 新增 F16（~1.84 GB）全精度档，设置页新增
+#         「时间轴对齐精度」下拉（Q4／Q5／Q8／F16，crisp_fa_quant；此前仅
+#         隐藏设置）。bf16 值视同 f16（上游 BF16 权重转 GGUF 后以 F16 存储等效）。
+#   修复：SHA256 清单同步上游重传的 qwen3-asr-1.7b-q4_k.gguf（LFS oid 变更，
+#         旧清单会让新下载校验失败）；核心 zip 解压后的临时档清理遇 Windows
+#         杀软短暂锁文件时不再让已完成的安装整个报错（ignore_cleanup_errors）。
+#   修复：左下角状态条的静态 data-i18n 属性会在启动时把「模型已就绪」覆盖回
+#         「尚未加载模型」——去掉属性，动态文字由 refreshStatus 本地化写入。
+#   测试：完整性测试补 8 个下载 URL 覆盖；修复 2 例 Linux 独有的队列竞态
+#         （快照测试的 started 重置窗口、重启测试的归档 meta 写入窗口）；
+#         清理重复测试类（ruff F811）与 3 处 mypy 类型告警，CI 三门禁恢复绿。
+#   本机验证：205 例单测；cohere nano 端到端（加载/文件转录/实时出字/FA 对齐
+#         兼容）与 UI 级冒烟（模型页/设置页/健康检查/选择持久化）全通。
 
 # ── 2.4.2 更新汇总（录音实时出字：常驻识别，免每段重载模型）──────────────────
 #   录音：CrispASR 逐段上传改走常驻 `crispasr --server`（仅绑 127.0.0.1、端口

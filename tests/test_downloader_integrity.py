@@ -38,8 +38,15 @@ class TestSha256Manifest(unittest.TestCase):
             "https://huggingface.co/Echo9Zulu/Qwen3-ASR-0.6B-INT8_ASYM-OpenVINO/resolve/main/decoder_model.bin",
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
             f"{D._ALIGNER_GGUF_BASE}/qwen3-forced-aligner-0.6b-q5_0.gguf",
+            f"{D._ALIGNER_GGUF_BASE}/qwen3-forced-aligner-0.6b-f16.gguf",
             f"{D._QWEN3_ASR_GGUF_BASE}/qwen3-asr-1.7b-q8_0.gguf",
+            f"{D._QWEN3_ASR_GGUF_BASE}/qwen3-asr-1.7b-f16.gguf",
             f"{D._QWEN3_ASR_JA_GGUF_BASE}/qwen3-asr-1.7b-ja-anime-q4_k.gguf",
+            # Cohere Transcribe 2（两个模型 × 三量化）
+            *[
+                f"https://huggingface.co/{D._cohere2_repo(m)}/resolve/main/{D.cohere2_gguf_filename(m, q)}"
+                for m in ("cohere2", "cohere2-nano") for q in ("q4", "q8", "f16")
+            ],
         ]
         for u in urls:
             self.assertIn(D._sha_key_for_url(u), D._SHA256_MANIFEST, u)

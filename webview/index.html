@@ -48,7 +48,10 @@
 
     <div class="side-foot">
       <div class="status-dot off" id="model-status" title="">
-        <span class="dot"></span><span class="t" data-i18n="status.needModel">尚未加载模型</span>
+        <!-- 动态文字由 refreshStatus() 写入（含本地化）；不带 data-i18n——
+             否则启动时 setLang 的 apply 会在 refreshStatus 之后把文字覆盖回
+             「尚未加载模型」，就绪状态显示不出来（实测 2026-12）。 -->
+        <span class="dot"></span><span class="t">尚未加载模型</span>
       </div>
     </div>
   </aside>
@@ -284,6 +287,13 @@
             <div class="seg" id="set-format"><button class="on" data-v="srt" data-i18n="set.fmtSrt">SRT 字幕</button><button data-v="txt" data-i18n="set.fmtTxt">纯文本</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.modelDir">模型下载位置</div><div class="d" data-i18n="set.modelDirDesc">Qwen / Whisper 模型的存储目录；留空＝程序目录下的 ov_models（重启后生效）</div></div>
             <div class="with-browse"><input class="input mono" id="set-model-dir" data-i18n-ph="set.modelDirPh" placeholder="（留空＝默认位置）" style="width:260px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-model-dir-browse" data-i18n="common.browse">浏览…</button></div></div>
+          <div class="row"><div class="label"><div class="t" data-i18n="set.faQuant">时间轴对齐精度</div><div class="d" data-i18n="set.faQuantDesc">卡拉OK逐字对齐模型（Qwen3-ForcedAligner-0.6B）的量化档，仅 CrispASR 核心；切换后需重新「下载并加载模型」</div></div>
+            <select class="select" id="set-fa-quant" style="min-width:200px">
+              <option value="q4" data-i18n="set.faQ4">轻量 Q4（约 529 MB）</option>
+              <option value="q5" selected data-i18n="set.faQ5">标准 Q5（默认 · 约 643 MB）</option>
+              <option value="q8" data-i18n="set.faQ8">精确 Q8（约 986 MB）</option>
+              <option value="f16" data-i18n="set.faF16">全精度 F16（约 1.84 GB）</option>
+            </select></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.mirror">HuggingFace 镜像站</div><div class="d" data-i18n="set.mirrorDesc">下载模型较慢时可改用镜像</div></div>
             <input class="input mono" id="set-mirror" placeholder="hf-mirror.com" style="width:200px;max-width:100%"></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.ffmpeg">FFmpeg 路径</div><div class="d" data-i18n="set.ffmpegDesc">处理视频音轨所需（留空则需要时自动下载）</div></div>

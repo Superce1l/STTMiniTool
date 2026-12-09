@@ -26,9 +26,18 @@ _MODEL_CATALOG = [
     (_ENGINE_OV, "Qwen3-ASR-1.7B INT8", "openvino", {"cpu_model_size": "1.7B"}),
     (_ENGINE_CASR, "Qwen3-ASR-1.7B Q4 (CRISPASR)", "crispasr", {"crisp_model": "qwen3", "crisp_qwen_quant": "q4"}),
     (_ENGINE_CASR, "Qwen3-ASR-1.7B Q8 (CRISPASR)", "crispasr", {"crisp_model": "qwen3", "crisp_qwen_quant": "q8"}),
+    (_ENGINE_CASR, "Qwen3-ASR-1.7B F16 (CRISPASR)", "crispasr", {"crisp_model": "qwen3", "crisp_qwen_quant": "f16"}),
     # 日语动漫特化（cstr/qwen3-asr-1.7b-ja-anime）：同架构、针对日语微调，日文歌词/台词识别较佳。
     (_ENGINE_CASR, "Qwen3-ASR-1.7B 日语动漫 Q4 (CRISPASR)", "crispasr", {"crisp_model": "qwen3-ja", "crisp_qwen_quant": "q4"}),
     (_ENGINE_CASR, "Qwen3-ASR-1.7B 日语动漫 Q8 (CRISPASR)", "crispasr", {"crisp_model": "qwen3-ja", "crisp_qwen_quant": "q8"}),
+    # Cohere Transcribe 2（crispasr --backend cohere_v2，需核心 0.8.57+，加载时自动升级）：
+    # 14 语（含中文）＋原生 word timestamps（10ms）＋自动语言检测；Q4 轻量／Q8 推荐／F16 全精度。
+    (_ENGINE_CASR, "Cohere Transcribe 2 Nano Q4 (CRISPASR)", "crispasr", {"crisp_model": "cohere2-nano", "crisp_cohere_quant": "q4"}),
+    (_ENGINE_CASR, "Cohere Transcribe 2 Nano Q8 (CRISPASR)", "crispasr", {"crisp_model": "cohere2-nano", "crisp_cohere_quant": "q8"}),
+    (_ENGINE_CASR, "Cohere Transcribe 2 Nano F16 (CRISPASR)", "crispasr", {"crisp_model": "cohere2-nano", "crisp_cohere_quant": "f16"}),
+    (_ENGINE_CASR, "Cohere Transcribe 2 Q4 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "q4"}),
+    (_ENGINE_CASR, "Cohere Transcribe 2 Q8 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "q8"}),
+    (_ENGINE_CASR, "Cohere Transcribe 2 F16 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "f16"}),
     # OpenAI Whisper 官方模型（ggerganov/whisper.cpp GGML）：CrispASR 的 whisper
     # 后端直接兼容。5 档尺寸覆盖速度／精度需求。
 ] + [
@@ -37,17 +46,39 @@ _MODEL_CATALOG = [
     for size in _WHISPER_SIZES
 ]
 _QWEN_CASR_QUANT_LABEL = {"q4": "Qwen3-ASR-1.7B Q4 (CRISPASR)",
-                          "q8": "Qwen3-ASR-1.7B Q8 (CRISPASR)"}
+                          "q8": "Qwen3-ASR-1.7B Q8 (CRISPASR)",
+                          "f16": "Qwen3-ASR-1.7B F16 (CRISPASR)"}
 _QWEN_JA_CASR_QUANT_LABEL = {"q4": "Qwen3-ASR-1.7B 日语动漫 Q4 (CRISPASR)",
                              "q8": "Qwen3-ASR-1.7B 日语动漫 Q8 (CRISPASR)"}
+_COHERE2_QUANT_LABEL = {"q4": "Cohere Transcribe 2 Q4 (CRISPASR)",
+                        "q8": "Cohere Transcribe 2 Q8 (CRISPASR)",
+                        "f16": "Cohere Transcribe 2 F16 (CRISPASR)"}
+_COHERE2_NANO_QUANT_LABEL = {"q4": "Cohere Transcribe 2 Nano Q4 (CRISPASR)",
+                             "q8": "Cohere Transcribe 2 Nano Q8 (CRISPASR)",
+                             "f16": "Cohere Transcribe 2 Nano F16 (CRISPASR)"}
 # Whisper 尺寸提示（模型标签 → 提醒文字）
 _WHISPER_MODEL_NOTES = {
     "Whisper Large Turbo": ("Turbo（large-v3-turbo）：Large 级精度、解码速度快约 8 倍，"
                             "显存占用约为 Large 的一半，推荐优先。"),
     "Whisper Large":       "Large-v2：精度最高但速度最慢，适合追求极限准确度的离线场景。",
 }
-# 模型标签 → 提醒文字（Whisper 尺寸提示）
-_MODEL_NOTES = _WHISPER_MODEL_NOTES
+# Cohere Transcribe 2 提示（模型标签 → 提醒文字）
+_COHERE_MODEL_NOTES = {
+    "Cohere Transcribe 2 Nano Q4 (CRISPASR)": "0.45B：14 语＋原生词级时间戳＋自动语言检测，"
+                                              "284 MB 轻量档；需 CrispASR 0.8.57+（加载时自动升级核心）。",
+    "Cohere Transcribe 2 Nano Q8 (CRISPASR)": "0.45B：基本无损推荐档；"
+                                              "需 CrispASR 0.8.57+（加载时自动升级核心）。",
+    "Cohere Transcribe 2 Nano F16 (CRISPASR)": "0.45B：全精度参考档；"
+                                               "需 CrispASR 0.8.57+（加载时自动升级核心）。",
+    "Cohere Transcribe 2 Q4 (CRISPASR)":      "2.15B：精度最高的 Cohere 档，1.25 GB；"
+                                              "需 CrispASR 0.8.57+（加载时自动升级核心）。",
+    "Cohere Transcribe 2 Q8 (CRISPASR)":      "2.15B：基本无损推荐档（WER 与 fp32 持平）；"
+                                              "需 CrispASR 0.8.57+（加载时自动升级核心）。",
+    "Cohere Transcribe 2 F16 (CRISPASR)":     "2.15B：全精度参考档，4.3 GB；"
+                                              "需 CrispASR 0.8.57+（加载时自动升级核心）。",
+}
+# 模型标签 → 提醒文字（Whisper 尺寸 + Cohere 提示）
+_MODEL_NOTES = {**_WHISPER_MODEL_NOTES, **_COHERE_MODEL_NOTES}
 
 # 识别语言：crispasr 使用的常用语言清单（OpenVINO 改用 processor 的）
 _COMMON_LANGS = [
@@ -89,3 +120,25 @@ def _qwen_casr_dl(crisp_model: str):
                 download_qwen3_asr_ja_gguf)
     return (qwen3_asr_gguf_filename, quick_check_qwen3_asr_gguf,
             download_qwen3_asr_gguf)
+
+
+# Cohere Transcribe 2 系的 crisp_model 值（--backend cohere_v2，见 downloader）。
+_COHERE_CASR_MODELS = ("cohere2", "cohere2-nano")
+# 各 crispasr-Cohere 模型在下载消息中的中文注记
+_COHERE_CASR_NOTE = {"cohere2-nano": " Nano"}
+
+
+def _cohere2_dl(crisp_model: str):
+    """依 crisp_model 返回 Cohere 的 (文件名, 存在检查, 下载) 三个下载器函数。
+
+    downloader 的 Cohere API 签名是 (model_dir, model, quant)；这里用 lambda
+    固化 model、重排成与 _qwen_casr_dl 相同的「(model_dir, quant, …)」签名，
+    调用端（_load_crispasr 等）两系分派写法保持一致。
+    """
+    from downloader import (cohere2_gguf_filename, quick_check_cohere2_gguf,
+                            download_cohere2_gguf)
+    m = crisp_model if crisp_model in _COHERE_CASR_MODELS else "cohere2"
+    return (lambda quant: cohere2_gguf_filename(m, quant),
+            lambda d, quant: quick_check_cohere2_gguf(d, m, quant),
+            lambda d, quant, progress_cb=None: download_cohere2_gguf(
+                d, m, quant, progress_cb=progress_cb))
