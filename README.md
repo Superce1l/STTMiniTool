@@ -1,6 +1,6 @@
 # STTMiniTool（语音识别小工具）
 
-本地语音识别字幕生成工具 —— **数据不离开你的电脑**。以 Qwen3-ASR / OpenAI Whisper 为核心，
+本地语音识别字幕生成工具 —— **数据不离开你的电脑**。以 Qwen3-ASR / Cohere Transcribe / OpenAI Whisper 为核心，
 音频、视频、麦克风录音都能转成 SRT 字幕。**WebView 界面**（原生 WebView2 窗口），
 支持纯 CPU（OpenVINO INT8）与 GPU 加速（CrispASR：CUDA / Vulkan，NVIDIA / AMD / Intel）。
 
@@ -115,6 +115,7 @@
 | 当前引擎/模型 | 每段出字延迟 | 说明 |
 |---|---|---|
 | CrispASR + Qwen3 大模型 | 约 **0.3-0.8 秒** | 录音期间模型常驻、只上显存一次，延迟主要在推理本身 |
+| CrispASR + Cohere Transcribe | 约 **0.3-0.8 秒** | 常驻识别（同上）；不支持流式，按段走 HTTP 请求，实测可用 |
 | CrispASR + Whisper Base | 约 **0.2-0.4 秒** | 常驻后基本只剩推理；长句精度低于大模型 |
 | OpenVINO（CPU） | **无冷启动延迟** | 进程内推理，适合追求即时出字 |
 
@@ -143,9 +144,10 @@
 |--------|------|
 | **界面缩放** | 调整文字与控件大小 |
 | **输出格式** | 全局默认 SRT 字幕／纯文本 |
-| **模型下载位置** | Qwen/Whisper模型的存储目录；留空=程序目录下的ov_models(重启后生效)|
+| **模型下载位置** | Qwen / Cohere / Whisper 模型的存储目录；留空=程序目录下的ov_models(重启后生效)|
 | **HuggingFace 镜像站** | 下载较慢时可改用镜像（如 hf-mirror.com）|
 | **FFmpeg 路径** | 处理视频音轨用；留空＝自动检测／需要时下载 |
+| **时间轴对齐精度** | 卡拉OK逐字对齐模型（Qwen3-ForcedAligner-0.6B）的量化档：Q4／Q5 默认／Q8／F16；切换后重新「下载并加载模型」生效 |
 | **外观主题** | 浅色／深色／跟随系统 |
 | **界面语言** | 简体中文／English |
 
@@ -172,10 +174,41 @@
 
 | 模型 | 用途 |
 |------|------|
-| **Qwen3-ASR-1.7B Q4 / Q8** | 通用高识别率，中文断句佳 |
+| **Qwen3-ASR-1.7B Q4 / Q8 / F16** | 通用高识别率，中文断句佳；F16 为全精度参考档 |
 | **Qwen3-ASR-1.7B 日语动漫 Q4 / Q8** | 日语／动漫特化，日文歌词・台词识别明显较佳 |
+| **Cohere Transcribe 2 Q4 / Q8 / F16** | 2.15B 多语大模型：14 语＋自动语言检测＋原生词级时间戳，中英混说佳（详见下文） |
+| **Cohere Transcribe 2 Nano Q4 / Q8 / F16** | 0.45B 轻量版：同架构同能力，284 MB 起步，显存小／机器弱时首选 |
 | **OpenAI Whisper Base / Small / Medium / Large / Large-Turbo** | 官方 Whisper（ggerganov/whisper.cpp GGML），99 语言通用；Turbo 为 Large 级精度、约 8 倍速 |
-| **qwen3 ForcedAligner GGUF** | 字级时间轴对齐（卡拉OK逐字、精准字幕）；存于**模型目录** `ov_models/`，与其它模型同层 |
+| **qwen3 ForcedAligner GGUF（Q4 / Q5 / Q8 / F16）** | 字级时间轴对齐（卡拉OK逐字、精准字幕）；存于**模型目录** `ov_models/`，与其它模型同层；精度档在设置页「时间轴对齐精度」选择 |
+
+### Cohere Transcribe 2（`cohere_v2` 后端）
+
+[CohereLabs](https://huggingface.co/CohereLabs) 官方开源（Apache-2.0）的语音识别模型
+（conformer 编码器 + LLM 解码器），GGUF 取自 `cstr/cohere-transcribe-2.0[-nano]-GGUF`，
+下载带 SHA256 校验。**需 CrispASR 核心 0.8.57+**——核心本来就自动追上游最新 release，
+联网加载时即自动升级，无需手动操作。
+
+| 量化档 | Transcribe 2（2.15B） | Transcribe 2 Nano（0.45B） | 说明 |
+|--------|----------------------|---------------------------|------|
+| Q4     | ~1.25 GB             | ~284 MB                   | 轻量 |
+| Q8     | ~2.3 GB              | ~504 MB                   | **推荐**（WER 与 fp32 持平，基本无损） |
+| F16    | ~4.3 GB              | ~919 MB                   | 全精度参考档 |
+
+能力与特性：
+
+- **14 种语言**：中、英、日、韩、德、法、西、葡、意、荷、波兰、希腊、越南、阿拉伯，
+  内置**自动语言检测**（模型原生 LID，无需外部识别模型）与原生标点；
+- **模型原生词级时间戳（10 ms）**：模型自带 timestamp heads，所有量化档中保持
+  全精度——词级时间轴不因量化降级；挂 FA 对齐器时仍可按现有链路覆盖；
+- **中英混说识别佳**：单段音频里中英文自由切换无需指定语言；
+- **按语言过滤**：选择模型不支持的语言（粤语／俄语／泰语等）时自动降级为
+  **模型自动检测**，不会让整段转录报错无输出；
+- **不支持流式**：录音实时出字按段走常驻服务的 HTTP 请求（与文件转录同一机制），
+  实测可用——9 秒音频 CPU 单段约 0.5 秒（≈19× 实时，GTX 1660 SUPER 验证）。
+
+与 Qwen3-ASR 的取舍：Cohere 胜在**多语覆盖广、自动语言检测省心、原生词级时间戳**；
+Qwen3-ASR 胜在中文断句与「识别提示（hint）」偏置。两者都在 CrispASR 核心上运行，
+可随时热切换对比。
 
 ### Qwen · OpenVINO（纯 CPU）
 
