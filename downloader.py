@@ -687,7 +687,9 @@ def _run_hidden(cmd: list[str], timeout: int = 12) -> str:
     """执行外部指令并取回 stdout（隐藏控制台窗口）；失败回空字符串。"""
     import subprocess
     si = None
-    if _sys.platform == "win32":
+    # 用字面 sys.platform：mypy 依此收窄平台分支（_sys 别名不触发收窄，
+    # Linux 上分析 win32 专有属性会报 attr-defined——CI 实录）
+    if sys.platform == "win32":
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     try:
