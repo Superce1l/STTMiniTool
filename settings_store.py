@@ -76,6 +76,31 @@ class SettingsStore:
                 self._write(cur)
             return cur
 
+    def _backup_unreadable(self) -> None:
+        """现有文件读不成 JSON 对象 → 先留一份副本再被覆盖（调用方须已持锁）。
+
+        read() 把损坏／半截／顶层不是对象的文件当空设置返回，随后任何一次
+        update() 都会用「空 + 这次的补丁」把它盖掉——使用者原本的设置（多半
+        还能手工救回大半）就此消失。副本放在同目录，成功与否都不影响写入。
+        """
+        try:
+            raw = self.path.read_bytes()
+        except OSError:
+            return                             # 不存在／读不了：没什么可备份
+        try:
+            if isinstance(json.loads(raw.decode("utf-8")), dict):
+                return                         # 完好
+        except Exception:
+            pass
+        try:
+            import shutil
+            import time
+            bak = self.path.with_name(
+                f"{self.path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}.bak")
+            shutil.copy2(self.path, bak)
+        except OSError:
+            pass
+
     def _write(self, cur: dict):
         """原子落盘 + 刷新缓存（调用方须已持锁）。
 
@@ -83,6 +108,7 @@ class SettingsStore:
         settings.json.tmp 而互相截断／FileNotFoundError（反馈 #6）。
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._backup_unreadable()
         fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent),
                                         prefix=self.path.name + ".", suffix=".tmp")
         try:

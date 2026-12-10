@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
 from transcription_queue import TaskQueue
 from webview_backend import WebBackend
 
@@ -261,6 +262,76 @@ class QueueBackendCase(unittest.TestCase):
         wait_until(lambda: jid not in [j["id"] for j in self.be.queue_status()["jobs"]],
                    msg="hidden job not dropped")
         self.assertNotIn(jid, self.be._archive)
+
+    def test_transcribe_via_queue_cancelled_while_queued_does_not_hang(self):
+        """回归：hidden 任务在排队中被取消 → 执行体不会跑、done_event 永不置位。
+
+        旧实现 ev.wait() 无超时：调用线程（HTTP handler）连同上传临时目录永久
+        挂起，录音页后续分段全部卡死。
+        """
+        gate = threading.Event()
+
+        def slow(opts, progress_cb=None):
+            gate.wait(timeout=10)
+            return {"segments": [], "srtPath": ""}
+
+        self.be.transcribe = slow
+        blocker = self._upload("blocker.wav")
+        wait_until(lambda: self.be.queue_status()["current"] == blocker, msg="not running")
+
+        out = {}
+
+        def call():
+            try:
+                out["res"] = self.be.transcribe_via_queue({"name": "live.wav", "path": "x"})
+            except Exception as e:            # noqa: BLE001
+                out["err"] = e
+
+        t = threading.Thread(target=call, daemon=True)
+        t.start()
+        wait_until(lambda: len(self.be.queue_status()["jobs"]) == 2, msg="live job not queued")
+        live = [j["id"] for j in self.be.queue_status()["jobs"] if j["id"] != blocker][0]
+        self.assertTrue(self.be.cancel_job(live))      # 排队中取消 → 直接跳过
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive(), "transcribe_via_queue 永久挂起")
+        self.assertIsInstance(out.get("err"), RuntimeError, out)
+        self.assertIn("已取消", str(out["err"]))
+        gate.set()
+
+    def test_failed_event_carries_retryable(self):
+        """前端据事件里的 retryable 画「重试」按钮；只靠快照的话失败时按钮不出现。"""
+        def boom(opts, progress_cb=None):
+            raise RuntimeError("boom")
+
+        self.be.transcribe = boom
+        jid = self._upload("bad.wav")
+        wait_until(lambda: self._state(jid) == "failed")
+        wait_until(lambda: jid in self.be._archive, msg="not archived")
+        evs = [p for ev, p in self.events if ev == "queue" and p.get("id") == jid]
+        failed = [p for p in evs if p.get("kind") == "failed"][-1]
+        self.assertTrue(failed["hasAudio"])
+        self.assertTrue(failed["retryable"])
+        # 终态之前的事件不带这两个字段
+        self.assertNotIn("retryable", [p for p in evs if p.get("kind") == "queued"][0])
+
+    def test_clear_finished_also_removes_archive(self):
+        """「清空已完成」要连归档一起清：本会话完成的任务以前清不掉归档目录，
+        重启后又回来；而重启恢复的任务却被连输入一起删——同一按钮两种语义。"""
+        self.be.transcribe = lambda opts, progress_cb=None: {
+            "segments": [], "srtPath": "x.srt"}
+        jid = self._upload("keep.wav")
+        wait_until(lambda: self._state(jid) == "finished")
+        wait_until(lambda: jid in self.be._archive, msg="not archived")
+        self.assertTrue(list(self.be._queue_archive.glob("*")))
+
+        self.be.queue_clear_finished()
+        self.assertEqual(self.be._archive, {})
+        self.assertEqual(self.be._job_spool, {})
+        self.assertEqual(list(self.be._queue_archive.glob("*")), [])
+
+        be2 = self._restart()                         # 重启后不再「复活」
+        self.assertEqual(be2.queue_status()["jobs"], [])
+        be2.close_queue()
 
 
 if __name__ == "__main__":

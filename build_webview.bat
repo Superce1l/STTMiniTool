@@ -47,6 +47,7 @@ SET PYTHON=%VENV%\Scripts\python.exe
 
 echo === Step 1: Ensure PyInstaller + pywebview ===
 %PYTHON% -m pip install pyinstaller pywebview --quiet
+IF ERRORLEVEL 1 GOTO :pip_failed
 
 echo.
 echo === Step 2: Locate dependency paths ===
@@ -69,8 +70,15 @@ IF NOT EXIST "%SRC%\ov_models\silero_vad_v4.onnx" (
 REM ---------------------------------------------------------------------
 REM  Shared PyInstaller arguments (same payload for both flavors).
 REM  Kept in one variable so onedir / onefile can never drift apart.
+REM
+REM  --python-option "X utf8" turns on Python UTF-8 mode (= `python -X utf8`).
+REM  It has to be done by the bootloader: runtime_hook_utf8.py sets the
+REM  PYTHONUTF8 environment variable AFTER the interpreter is initialized,
+REM  which cannot change the running process. Without this option releases
+REM  ran WITHOUT UTF-8 mode while a dev box that has PYTHONUTF8=1 in its
+REM  environment runs WITH it.
 REM ---------------------------------------------------------------------
-SET SHARED=--windowed --name "STTMiniTool" --icon "%SRC%\assets\icon.ico" --add-data "%SRC%\assets\icon.ico;." --add-data "%OV_PKG%;openvino" --add-data "%KNF_DIR%;kaldi_native_fbank" --add-data "%SRC%\webview;webview_assets" --add-data "%SRC%\prompt_template.json;." --add-data "%SRC%\ov_models\mel_filters.npy;ov_models" --add-data "%SRC%\ov_models\silero_vad_v4.onnx;ov_models" --add-data "%SRC%\app.py;." --add-data "%SRC%\webview_backend.py;." --add-data "%SRC%\webview_server.py;." --add-data "%SRC%\engine_types.py;." --add-data "%SRC%\settings_store.py;." --add-data "%SRC%\ffmpeg_utils.py;." --add-data "%SRC%\audio_io.py;." --add-data "%SRC%\version.py;." --add-data "%SRC%\fa_aligner.py;." --add-data "%SRC%\crisp_engine.py;." --add-data "%SRC%\subtitle_lines.py;." --add-data "%SRC%\cli_mode.py;." --add-data "%SRC%\chatllm_engine.py;." --add-data "%SRC%\diarize.py;." --add-data "%SRC%\processor_numpy.py;." --add-data "%SRC%\proc_guard.py;." --add-data "%SRC%\applog.py;." --add-data "%SRC%\motw_unblock.py;." --runtime-hook "%SRC%\runtime_hook_utf8.py" --collect-all webview --collect-all pythonnet --collect-all clr_loader --collect-data certifi --collect-all tokenizers --collect-all scipy --hidden-import certifi --hidden-import webview --hidden-import webview.platforms.edgechromium --hidden-import webview.platforms.winforms --hidden-import clr --hidden-import clr_loader --hidden-import pythonnet --hidden-import proxy_tools --hidden-import app --hidden-import webview_backend --hidden-import webview_server --hidden-import engine_types --hidden-import settings_store --hidden-import openvino --hidden-import openvino.runtime --hidden-import onnxruntime --hidden-import soundfile --hidden-import scipy --hidden-import scipy.cluster --hidden-import scipy.cluster.hierarchy --hidden-import scipy.spatial --hidden-import scipy.spatial.distance --hidden-import scipy._lib.messagestream --hidden-import crisp_engine --hidden-import subtitle_lines --hidden-import cli_mode --hidden-import version --hidden-import fa_aligner --hidden-import proc_guard --hidden-import applog --hidden-import motw_unblock --hidden-import diarize --hidden-import audio_io --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module transformers --exclude-module qwen_asr --exclude-module triton --exclude-module bitsandbytes
+SET SHARED=--windowed --name "STTMiniTool" --python-option "X utf8" --icon "%SRC%\assets\icon.ico" --add-data "%SRC%\assets\icon.ico;." --add-data "%OV_PKG%;openvino" --add-data "%KNF_DIR%;kaldi_native_fbank" --add-data "%SRC%\webview;webview_assets" --add-data "%SRC%\prompt_template.json;." --add-data "%SRC%\ov_models\mel_filters.npy;ov_models" --add-data "%SRC%\ov_models\silero_vad_v4.onnx;ov_models" --add-data "%SRC%\app.py;." --add-data "%SRC%\webview_backend.py;." --add-data "%SRC%\webview_server.py;." --add-data "%SRC%\engine_types.py;." --add-data "%SRC%\settings_store.py;." --add-data "%SRC%\ffmpeg_utils.py;." --add-data "%SRC%\audio_io.py;." --add-data "%SRC%\version.py;." --add-data "%SRC%\fa_aligner.py;." --add-data "%SRC%\crisp_engine.py;." --add-data "%SRC%\subtitle_lines.py;." --add-data "%SRC%\cli_mode.py;." --add-data "%SRC%\chatllm_engine.py;." --add-data "%SRC%\diarize.py;." --add-data "%SRC%\processor_numpy.py;." --add-data "%SRC%\proc_guard.py;." --add-data "%SRC%\applog.py;." --add-data "%SRC%\motw_unblock.py;." --runtime-hook "%SRC%\runtime_hook_utf8.py" --collect-all webview --collect-all pythonnet --collect-all clr_loader --collect-data certifi --collect-all tokenizers --collect-all scipy --hidden-import certifi --hidden-import webview --hidden-import webview.platforms.edgechromium --hidden-import webview.platforms.winforms --hidden-import clr --hidden-import clr_loader --hidden-import pythonnet --hidden-import proxy_tools --hidden-import app --hidden-import webview_backend --hidden-import webview_server --hidden-import engine_types --hidden-import settings_store --hidden-import openvino --hidden-import openvino.runtime --hidden-import onnxruntime --hidden-import soundfile --hidden-import scipy --hidden-import scipy.cluster --hidden-import scipy.cluster.hierarchy --hidden-import scipy.spatial --hidden-import scipy.spatial.distance --hidden-import scipy._lib.messagestream --hidden-import crisp_engine --hidden-import subtitle_lines --hidden-import cli_mode --hidden-import version --hidden-import fa_aligner --hidden-import proc_guard --hidden-import applog --hidden-import motw_unblock --hidden-import diarize --hidden-import audio_io --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module transformers --exclude-module qwen_asr --exclude-module triton --exclude-module bitsandbytes
 
 REM Clean the output folders so a stale exe/_internal never lingers.
 IF EXIST "%SRC%\dist2\STTMiniTool" rmdir /S /Q "%SRC%\dist2\STTMiniTool"
@@ -151,6 +159,11 @@ GOTO :eof
 :dep_failed
 echo.
 echo  ERROR: could not locate openvino / kaldi_native_fbank in the venv.
+GOTO :fail
+
+:pip_failed
+echo.
+echo  ERROR: could not install PyInstaller / pywebview into the venv.
 GOTO :fail
 
 :build_failed

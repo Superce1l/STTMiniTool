@@ -9,12 +9,98 @@
 """
 from __future__ import annotations
 
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 
 # WebView 版独立版本字符串（与 __version__ 同值）。
 # 显示于 WebView 设置页的版本徽章；保留常数名是为了不动既有引用
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
+
+# ── 2.5.1 更新汇总（代码审查修复 + 界面字体随程序内置）──────────────────
+#   下载：未下完的内容只落 .part，长度与哈希都通过才原子替换成正式文件。旧实现
+#         直接往正式路径写——连接被重置／进程被杀时残档留在正式路径，各入口
+#         只看「存在」就当成已下载，既不再续传也不再校验（实测 0 字节残留也
+#         通过）；LFS 指针残留时还会从指针末尾「续传」。full_verify 新增
+#         purge_bad：先删掉哈希不符的文件，随后的 download_all 才会重新下载；
+#         对齐器残档可补完。
+#   下载：证书验证失败时，没有哈希保护的下载不再自动降级为「不验证」（证书
+#         验证失败正是中间人可主动制造的现象）——只对有 SHA256 清单／pin 的
+#         下载自动降级，其余须在设置页显式开启「允许证书不受信任时继续下载」
+#         （默认关；tls_allow_unverified）。_ssl_ctx() 去掉无主机名单的「不
+#         验证」兜底；查 CrispASR 版本号的降级同受该开关控制。
+#   下载：镜像站地址没写 scheme 自动补 https://（此前 urllib 报 unknown url
+#         type）；NVIDIA 驱动版本查不到时 CUDA 按 12 推荐（此前默认推 543MB
+#         的 CUDA 13 包，驱动不够时后端起不来）；Whisper GGML 就绪判定只看根
+#         目录（只在子目录时旧判定报「已就绪」不下载，加载却失败）；下载锁目录
+#         不可写不再误报「另一个实例正在下载」；ffmpeg 解压遇杀软锁文件不再
+#         把成功的安装报成失败。
+#   上传：请求体在关闭边界之前断开 → 400「上传未完成」。旧实现把 EOF 当正常
+#         结束：写了前半段的文件被当成完整上传送去转录，拿到「只到一半」的字
+#         幕且毫无提示。multipart 部件头（64KB）与表单字段（1MB）设上限（此前
+#         只有「整个请求体 10GB」一道，实测 200MB 请求体 → 约 400MB 内存
+#         峰值）；文件名含分号（lec; part 1.mp4）不再被截成 lec。
+#   服务：上传被拒（类型不对／超限）时客户端能收到错误 JSON 而不是网络错误
+#         （Windows 上带未读数据 close 发的是 RST，客户端连响应都没读到）；
+#         Content-Length 非法／负数、顶层不是对象的 JSON → 400（负数会让
+#         read(-1) 读到 EOF 卡死）；GET 里的异常也回结构化 500；SSE 每个订阅
+#         者的队列改为有界（256 条，满时丢最旧——旧实现 maxsize=0，丢弃逻辑
+#         永不触发）；音轨回放支持 bytes=-N、区间越界回 416（旧做法回 1 字节
+#         的 206，客户端解码出一段噪音）。
+#   队列：「找不到音频文件」在 try 之前抛出，跳过 finally 的忙碌门释放——之后
+#         所有转录都报「已有识别任务进行中」直到重启。worker 暂停时不再空转
+#         （实测 3s 墙钟烧 3s CPU）；执行体抛 SystemExit 时任务落 failed 而不
+#         是永远停在 running；worker 退出在锁内摘牌（并发 submit 不再漏拉
+#         起）；排队中被取消的录音分段立即回「已取消」（HTTP 线程永久挂起、
+#         后续分段全卡死）；失败／取消事件带上 retryable；「清空已完成」连
+#         归档一起清（此前重启又回来）；meta.json 原子写改用唯一临时名 +
+#         带重试的替换。
+#   超时：ffmpeg 抽音轨／切片／转码加 30 分钟超时（此前挂死的 ffmpeg 连同忙碌
+#         门永久卡住）；超时杀整棵进程树（只杀直接子进程时后代握着管道不放，
+#         subprocess.run(timeout=) 名存实亡）。经 ffmpeg 转码的临时目录读完
+#         即删（此前 m4a/aac/wma 每个文件漏一个 aio_* 目录）。
+#   引擎：取消 CrispASR 转录立即生效——看门狗线程此前直接 return（注释写着
+#         「杀进程」），子进程不出新行的整段时间里点了取消要等到下一行输出。
+#         非 ASCII 路径防线补全：exe／模型／对齐器／输出都尽量给纯 ASCII
+#         写法（8.3 短名），不能的音频复制进保证纯 ASCII 的目录（旧防线复制
+#         进 %TEMP%——用户名是中文时它本身就含非 ASCII；输出文件此前从没防
+#         过）。常驻 --server 不再给 cohere_v2 挂 --lid-model。
+#   发行：--python-option "X utf8"——运行时钩子里设 PYTHONUTF8 是在解释器启动
+#         之后，改变不了当前进程；此前发行版一直没运行在 UTF-8 模式而开发机
+#         （环境里有 PYTHONUTF8=1）却在。关窗硬退出不再被「没有标准流」挡住
+#         （裸调 sys.stdout.flush() 抛 AttributeError，os._exit 永远不执行）。
+#   设置：逐键校验入库（scale:null 之类此前先写进 settings.json，之后每次读
+#         设置都抛异常、设置页永远打不开）；文件损坏时先留 .corrupt-<时间>.bak
+#         再被覆盖；单实例状态写入带重试的原子替换；日志「取句柄 + 写入」同
+#         一次持锁（跨月换文件时那行日志静默丢失）。
+#   界面：录音授权弹窗期间连点不再开两路麦克风；每段的缓冲／时间轴绑在它自
+#         己的 recorder 上（「停止后立刻再按开始」不再丢收尾段、不再遗留关不
+#         掉的麦克风）；实时存档写失败开关拨回；录音分段的隐藏任务不进队列面
+#         板；队列暂停时面板保持可见（有「继续」入口）；分段上传失败不再补发
+#         全局 /api/cancel（会误取消后台正在跑的长片）；模型切换被拦下时界面
+#         回弹、录音中同样禁止切换；设备检测失败不再让整段渲染落空、占位不再
+#         写死示例硬件；get_accel 笔误（应为 getAccel）让加速版本的下载状态
+#         提示不更新；Ctrl+Z 在文本框里放行浏览器撤销；init 三步各自兜底。
+#   断行：夹在两个数字之间的 . 与 ,（3.14、1,000）不再当句界；词内的撇号与
+#         连字符属于这个词（don't、state-of-the-art、GPT-4）。
+#   CLI：--version（无控制台的 EXE 里 argparse 自带的会对 None 的 stderr 报
+#         错）；apply -o 指到输入／基准自己时拒绝（会把校正稿覆盖成字幕文
+#         本）；JSON 输出原子落盘；不再每次运行在 %TEMP% 留一个
+#         sttminitool-cli-* 目录。
+#   字体：界面字体随程序内置（Space Grotesk / Noto Sans SC / Space Mono，SIL
+#         OFL 1.1；110 个 woff2 + 3 份许可文本，css/fonts.css 由
+#         scripts/fetch_fonts.py 生成）。此前每次启动从 fonts.googleapis.com
+#         现取——不可达时首屏要等到请求超时才画出来，离线也用不了。CJK 保留
+#         切片，首屏只加载用到的；font-display 由 swap 改 block。发行包 +约
+#         4.7 MB。
+#   依赖：kaldi_native_fbank 补进 requirements（说话者分离的 fbank 前处理，
+#         此前两份清单都没声明，按清单装出的环境开分离时 ImportError）；lock
+#         补 proxy-tools／bottle。CI：最小权限、并发取消、ruff／mypy 钉版本、
+#         可选预取 VAD 模型（相关用例此前在 CI 里静默 skip，从没真正跑过）。
+#   测试：205 → 313 例（1 例因本机卷未启用 8.3 短名而 skip）；测试经
+#         STTMINITOOL_BASE_DIR／STATE_DIR 隔离到临时目录，不再写进真实运行
+#         目录（logs/、queue-spool/、settings.json）；前端行为由无头 Edge 断言
+#         覆盖（45 项）。未实测：真机 UI 冒烟、PyInstaller 打包
+#         （--python-option "X utf8" 与字体内置在冻结版里的路径未经实机验证）。
 
 # ── 2.5.0 更新汇总（新引擎模型：Cohere Transcribe 2 系列 + 对齐器/ASR 全精度档）──
 #   模型：新增 Cohere Transcribe 2（2.15B）与 Transcribe 2 Nano（0.45B）共 6 个

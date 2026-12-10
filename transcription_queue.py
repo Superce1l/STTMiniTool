@@ -206,6 +206,16 @@ class TaskQueue:
         with self._cv:
             return self._current
 
+    def state_of(self, jid: str) -> str | None:
+        """任务当前状态；任务不存在（已终态后被 drop）回 None。
+
+        供同步等待方（webview_backend.transcribe_via_queue）判定「任务在排队
+        中被取消、执行体根本不会跑」——这时没有任何事件可等，只能查状态。
+        """
+        with self._cv:
+            job = self._jobs.get(jid)
+            return None if job is None else job["state"]
+
     def pending_ids(self) -> list[str]:
         """排队中的任务 id（执行顺序）。"""
         with self._cv:
@@ -258,8 +268,9 @@ class TaskQueue:
         self._paused.set()
         with self._cv:
             self._cv.notify_all()
-        if wait and self._thread and self._thread.is_alive():
-            self._thread.join(timeout=10)
+        t = self._thread
+        if wait and t is not None and t.is_alive():
+            t.join(timeout=10)
 
     # ── 内部 ─────────────────────────────────────────────────────────
     @staticmethod
@@ -290,7 +301,13 @@ class TaskQueue:
     def _take(self, timeout: float) -> str | None:
         """取下一个可执行的任务 id（暂停时回 None，不阻塞太久）。"""
         with self._cv:
-            if self._stop.is_set() or self._paused.is_set():
+            if self._stop.is_set():
+                return None
+            if self._paused.is_set():
+                # 暂停时也要等：立即返回会让 _run 在「还有未终态任务」时无休眠
+                # 空转、占满一个核（实测 3s 墙钟烧 3s CPU）。resume()/close()
+                # 都会 notify_all，这里醒来后直接回 None 由 _run 重新判定。
+                self._cv.wait(timeout)
                 return None
             if self._resume:
                 return self._resume.popleft()
@@ -305,17 +322,32 @@ class TaskQueue:
                 return self._pending.popleft()
             return None
 
+    def _finish(self):
+        """worker 退出前在锁内摘掉 self._thread。
+
+        _ensure_worker 靠「_thread 是否还活着」决定要不要拉起新 worker；线程从
+        判定退出到真正结束之间若只靠 is_alive()，并发 submit 会误以为还有
+        worker 在跑而不拉起，新任务永远没人执行。摘牌与 submit 入队同一把锁，
+        两边先后有序，不存在这个窗口。
+        """
+        with self._cv:
+            if self._thread is threading.current_thread():
+                self._thread = None
+
     def _run(self):
         while True:
             if self._stop.is_set():
+                self._finish()
                 return
             jid = self._take(self._idle_poll)
             if jid is None:
                 with self._cv:
                     if self._stop.is_set():
+                        self._thread = None
                         return
                     if self._all_terminal():
-                        return    # 无待办 → 退出（submit/resume 会重新拉起）
+                        self._thread = None    # 无待办 → 退出（submit/resume 会重新拉起）
+                        return
                 continue
             with self._cv:
                 job = self._jobs.get(jid)
@@ -343,7 +375,10 @@ class TaskQueue:
             try:
                 job["result"] = job["fn"](job["cancel_event"])
                 job["state"] = "finished"
-            except Exception as e:
+            except BaseException as e:
+                # 接 BaseException：执行体若抛 SystemExit 之类，只接 Exception 会
+                # 让任务永远停在 running（幽灵任务），且 worker 线程带异常死亡、
+                # 后面的排队任务无人执行。这里统一落 failed，队列继续跑。
                 job["state"] = "failed"
                 job["error"] = f"{type(e).__name__}: {e}"
             finally:

@@ -8,7 +8,7 @@
 > 的本地改进分支（fork 起点 v2.0.0）。上游的繁体中文界面、批量识别、端点服务等内容在本分支中
 > 已按需移除或替换。本仓库地址：https://github.com/Superce1l/STTMiniTool
 >
-> 当前版本 **v2.3.1** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
+> 当前版本 **v2.5.1** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
 
 ---
 
@@ -237,7 +237,28 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 
 ## 版本历史
 
-- **v2.5.0（当前）**：新引擎模型 **Cohere Transcribe 2 系列** + 全精度档——
+- **v2.5.1（当前）**：全量代码审查修复 + 界面字体随程序内置（详见
+  [发行说明](docs/release-notes-v2.5.1.md)）——
+  - 🔒 **下载**：未下完的只落 `.part`，长度与哈希都通过才成为正式文件（残档不再被
+    当成「已下载」）；证书验证失败时**没有哈希保护的下载不再自动降级**——设置页
+    新增「允许证书不受信任时继续下载」（默认关）；
+  - 📤 **上传**：上传中途断开明确报错（此前写了前半段的文件被当成完整上传，拿到
+    「只到一半」的字幕）；文件名含分号不再被截断；超限／被拒时能收到错误提示而
+    不是网络错误；音轨拖到接近末尾不再跳回开头；
+  - ⏱️ **不再卡死**：ffmpeg 抽音轨／切片／转码加 30 分钟超时；CrispASR **取消立即
+    生效**；「找不到音频文件」不再让之后的转录全报「已有识别任务进行中」；队列
+    暂停不再空转占满一个核；
+  - 🎙️ **录音**：授权弹窗期间连点不再开两路麦克风；「停止后立刻再按开始」不再丢
+    收尾段；队列暂停时面板保持可见（有「继续」入口）；实时存档写失败时开关拨回；
+  - 🔤 **字体随程序内置**：不再每次启动连 `fonts.googleapis.com`——被墙／断网时
+    首屏秒开、离线可用（SIL OFL 1.1，许可文本随附）；
+  - 🐍 **发行版真正进入 UTF-8 模式**：`--python-option "X utf8"`（此前运行时钩子
+    设环境变量的时机太晚，发行版一直没生效）；关窗硬退出不再被「没有标准流」
+    挡住；
+  - 🧪 **测试与 CI**：205 → 313 例，测试不再写进真实运行目录；CI 最小权限、
+    ruff／mypy 钉版本、补跑此前被静默跳过的 VAD 用例；`kaldi_native_fbank` 补进
+    依赖清单。
+- **v2.5.0**：新引擎模型 **Cohere Transcribe 2 系列** + 全精度档——
   - 🌐 **Cohere Transcribe 2（2.15B）/ Nano（0.45B）**：各配 Q4／Q8／F16 三档量化，
     14 语（含中文）＋自动语言检测＋原生标点；**模型原生词级时间戳（10ms）**，与
     卡拉OK逐字链路兼容；需 CrispASR 0.8.57+（加载时自动升级核心）；不支持流式，
@@ -470,6 +491,8 @@ webview/                # 前端（HTML / CSS / ESM，i18n：简中 / English，
   js/views/modelView.js #   模型页视图（自检 / 引擎与模型选择 / 加速版本 / 加载协调）
   js/bridge.js          #   QwenAPI 桥（web 回溯 HTTP+SSE / mock 展示模式；含请求超时）
   js/i18n.js            #   双语词典与 data-i18n 应用
+  css/fonts.css         #   界面字体样式表（由 scripts/fetch_fonts.py 生成，勿手改）
+  fonts/                #   内置字体 woff2（Space Grotesk / Noto Sans SC / Space Mono）+ OFL 许可文本
 app.py                  # ASR 引擎层（OpenVINO ASREngine / VAD / 常量），无 GUI
 crisp_engine.py         # CrispASR（CUDA / Vulkan）推理引擎：Whisper / Qwen3 GGUF
 applog.py               # 运行日志（转录/加载/下载事件 → logs/app-年月.log；并行实例按 PID 分文件）
@@ -482,7 +505,7 @@ slicing.py              # 长音频切片纯函数层（切片计划/合并去�
 model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；CLI --profile 同源）
 transcription_service.py# 转录编排 mixin（WebBackend 继承：单片/切片/ffmpeg 就绪）
 transcription_queue.py  # 转录队列（单 worker FIFO；暂停/恢复、进度、结果；事件经 SSE 推送）
-tests/                  # 单元测试 189 例（unittest；python -m unittest discover -s tests）
+tests/                  # 单元测试 313 例（unittest；python -m unittest discover -s tests）
 fa_aligner.py           # ForcedAligner 字级时间轴（OpenVINO 卡拉OK逐字用，调 chatllm main.exe）
 diarize.py              # 说话者分离引擎（外部 ONNX，不依赖 torch）
 audio_io.py             # 音频读取（16k mono，零 librosa/numba）
@@ -495,6 +518,7 @@ version.py              # 版本单一事实来源
 build_webview.bat       # PyInstaller 双格式打包（onedir + onefile，各自出发行 zip；不同捆 CrispASR）
 motw_unblock.py         # 启动自清 Mark-of-the-Web（onedir 发行版必需）
 assets/make_icon.py     # 图标生成（SVG → PNG/ICO，语音转文字图标）
+scripts/fetch_fonts.py  # 取界面字体到本地（webview/fonts/ + css/fonts.css；需联网，仅标准库）
 pyproject.toml          # ruff / mypy 工具链配置（CI 分级门禁）
 requirements-lock.txt   # 依赖锁定版本（可复现构建）
 .github/workflows/ci.yml# CI：unittest（Windows+Ubuntu）/ ruff / mypy
@@ -516,7 +540,7 @@ pip install -r requirements.txt        # 或 requirements-lock.txt（精确锁�
 python app_webview.py          # 启动 WebView 界面
 ```
 
-运行测试（189 例，无需模型即可跑绝大部分）：
+运行测试（313 例，无需模型即可跑绝大部分）：
 
 ```bash
 python -m unittest discover -s tests

@@ -370,17 +370,15 @@
     emit("progress", { pct: 3, status: tr("file.uploading", "上传中…") });
     // 上传 + 转录是分钟级长任务（进度经 SSE 推送）；不发固定分钟数上限，
     // 见 TRANSCRIBE_TIMEOUT_MS 处的说明。
-    let r;
-    try {
-      r = await apiFetch("/api/transcribe",
-        { method: "POST", body: fd, headers: authHeaders() }, TRANSCRIBE_TIMEOUT_MS);
-    } catch (e) {
-      // 传输层失败（连接被重置 / 服务端提前关闭 / 浏览器内部错误）：这次请求
-      // 已经没人收结果了。告知后端停下——否则「界面已报错、后端还在烧 GPU
-      // 转录」会一直持续到整档跑完，结果也无人接收（反馈 #4/#5）。
-      try { await apiPost("/api/cancel", {}); } catch {}
-      throw e;
-    }
+    //
+    // 传输层失败（连接被重置 / 超时 abort）时这里不再补发全局 /api/cancel。
+    // 那是「界面已报错、后端还在烧 GPU」（反馈 #4/#5）的旧补救，但现在会误伤：
+    // /api/cancel 取消的是「当前正在跑的任务」，不是「这次请求的任务」——录音
+    // 分段上传一失败，后台队列里正在跑的那个半小时的长片就被一并取消了。
+    // 服务端已有断连看门狗（webview_server._transcribe 每秒探测连接，断了即按
+    // jobId 取消该请求自己的任务），请求没送到的情况则本来就没有任务可取消。
+    const r = await apiFetch("/api/transcribe",
+      { method: "POST", body: fd, headers: authHeaders() }, TRANSCRIBE_TIMEOUT_MS);
     if (!r.ok) {
       let msg = "HTTP " + r.status;
       try { msg = (await r.json()).error?.message || msg; } catch {}
@@ -395,7 +393,7 @@
   const MOCK = {
     cancelled: false,
     status: { modelReady: true, backend: "GPU · CRISPASR（Vulkan）", device: "NVIDIA GeForce RTX", version: "webview 0.1", appName: "语音识别小工具", hasAnyModel: false, selectedReady: false },
-    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "light", uiLang: "简体中文", faQuant: "q5" },
+    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "light", uiLang: "简体中文", faQuant: "q5", tlsInsecure: false },
     accel: {
       ok: true, applicable: true, engine: "crispasr",
       selected: "vulkan", recommended: "vulkan",

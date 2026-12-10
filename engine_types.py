@@ -15,6 +15,7 @@ crisp_engine 若回过头 import app 会形成循环导入。subtitle_lines 只�
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -35,9 +36,18 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
 def base_dir() -> Path:
-    """App 根目录（PyInstaller 冻结时为 EXE 旁，否则为源码目录）。"""
+    """App 根目录（PyInstaller 冻结时为 EXE 旁，否则为源码目录）。
+
+    源码运行时可用环境变量 STTMINITOOL_BASE_DIR 整体改指别处（测试隔离用，
+    与 instance_lock 的 STTMINITOOL_STATE_DIR 同一约定）：settings.json、
+    subtitles/、queue-spool/、logs/ 都挂在它下面，测试不该写进使用者的真实
+    运行目录。冻结版忽略该变量。
+    """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
+    override = os.environ.get("STTMINITOOL_BASE_DIR")
+    if override:
+        return Path(override)
     return Path(__file__).parent
 
 

@@ -9,6 +9,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 最小权限：流水线只需读仓库内容，不需要 write（默认 token 权限过大，
+# 第三方 action 被攻破时会连带暴露）。
+permissions:
+  contents: read
+
+# 同一分支/PR 的新推送取消还在排队的旧运行；main 上的运行让其跑完（留完整的门禁记录）。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     name: unittest (${{ matrix.os }})
@@ -25,6 +35,11 @@ jobs:
           cache: pip
       - name: Install locked runtime deps
         run: pip install -r requirements-lock.txt
+      # VAD / 说话者分离相关的用例在模型缺失时静默 skip——不取模型的话这几组测试
+      # 在 CI 里从来没真正跑过。失败不拦门禁（网络问题不该让测试挂掉，只是继续 skip）。
+      - name: Fetch VAD model (optional — un-skips VAD-dependent tests)
+        run: python -c "from pathlib import Path; from downloader import _download_file, _VAD_URL; p = Path('ov_models'); p.mkdir(exist_ok=True); _download_file(_VAD_URL, p / 'silero_vad_v4.onnx')"
+        continue-on-error: true
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
@@ -36,7 +51,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff mypy
+      # 版本钉死到开发机实测组合：ruff / mypy 的规则与类型推断随版本变动，
+      # 浮动版本会让门禁在本地产物没变的情况下突然变红（或悄悄变松）。
+      - run: pip install ruff==0.17.6 mypy==2.3.1
       - name: ruff (real-error gate)
         run: ruff check .
       - name: mypy (pure-logic layer)

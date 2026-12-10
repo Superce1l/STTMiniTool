@@ -612,9 +612,25 @@ def main():
                     guard.clear_state()     # 清掉 instance.json，别留陈旧 URL
             except Exception:
                 pass
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(0)
+            _hard_exit(0)
+
+
+def _hard_exit(code: int = 0) -> None:
+    """尽力 flush 标准流，然后 os._exit——flush 出任何问题都不能挡住硬退出。
+
+    发行版以 console=False 打包：没有标准句柄时 sys.stdout / sys.stderr 是
+    None（PyInstaller 6 的加载器不修补标准流）。旧实现在这里裸调
+    sys.stdout.flush()，AttributeError 从嵌套 finally 逃逸，os._exit(0) 永远
+    不执行——进程改走正常终结（卸载引擎 DLL），正是上面注释要避免的「可能
+    卡成僵尸进程、持续占显存」路径，且发行版每次关窗都经过这里。
+    """
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            if _s is not None:
+                _s.flush()
+        except Exception:
+            pass
+    os._exit(code)
 
 
 if __name__ == "__main__":

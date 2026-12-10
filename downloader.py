@@ -19,31 +19,41 @@ from pathlib import Path
 
 
 def _ssl_ctx() -> ssl.SSLContext:
-    """建立 SSL Context，优先序：certifi bundle → 系统默认 → 不验证（fallback）。
+    """建立 SSL Context，优先序：certifi bundle → 系统默认。
 
     PyInstaller EXE 中 Python 的 CA bundle 路径常失效，
     certifi 包自带 Mozilla cacert.pem，是最可靠的修法。
-    若两者都不可用，才退回「不验证」模式（只用于可信任的 HuggingFace URL）。
+    两者都失败就原样抛错——不再退回「不验证」：那条兜底既没有主机名单、
+    也没有哈希保护，等于对任意证书放行（且从不留痕）。确有需要的网络环境
+    走 _ssl_ctx_unverified() 那条受控降级（见 _download_file_impl）。
     """
-    # 优先：certifi 包的 CA bundle
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:
         pass
-    # 次选：系统默认（开发环境通常正常）
-    try:
-        return ssl.create_default_context()
-    except Exception:
-        pass
-    # 最后降级：不验证（frozen EXE CA bundle 完全缺失时）
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode    = ssl.CERT_NONE
-    return ctx
+    return ssl.create_default_context()
 
 
 _SSL_UNVERIFIED_CTX: ssl.SSLContext | None = None
+# 使用者显式开启的「证书不受信任也继续」（设置 tls_allow_unverified）。默认关：
+# 证书验证失败本身正是中间人可主动制造的现象，不能替使用者决定放行。
+_TLS_INSECURE_OK = False
+
+
+def set_tls_insecure(ok: bool) -> None:
+    """开关「证书不受信任时仍降级下载无哈希保护的文件」（由设置页驱动）。
+
+    只认真正的布尔 / 数值 1：bool("false") 是 True，字符串一律不算开。
+    """
+    global _TLS_INSECURE_OK
+    _TLS_INSECURE_OK = (ok is True
+                        or (isinstance(ok, (int, float)) and not isinstance(ok, bool)
+                            and ok == 1))
+
+
+def _tls_insecure_ok() -> bool:
+    return bool(_TLS_INSECURE_OK)
 
 
 def _ssl_ctx_unverified() -> ssl.SSLContext:
@@ -92,13 +102,25 @@ _MIRROR_BASE: str = ""   # 例："https://hf-mirror.com"
 
 
 def set_mirror(base: str | None):
-    """设置 HuggingFace 镜像站台基底网址（如 'https://hf-mirror.com'）。
+    """设置 HuggingFace 镜像站台基底网址（如 'hf-mirror.com' 或 'https://hf-mirror.com'）。
 
     传入空字符串或 None 表示恢复使用官方 huggingface.co。
     仅改写 huggingface.co 来源；GitHub 等其他网域不受影响。
     """
     global _MIRROR_BASE
-    base = (base or "").strip().rstrip("/")
+    base = (base or "").strip().strip('"').strip("'").rstrip("/")
+    if base:
+        # 没写 scheme 的补 https://：否则拼出来的 "hf-mirror.com/…" 会让 urllib
+        # 抛 ValueError: unknown url type，与使用者填的内容对不上号。
+        if "://" not in base:
+            base = "https://" + base
+        from urllib.parse import urlsplit
+        try:
+            has_host = bool(urlsplit(base).hostname)
+        except ValueError:      # 方括号不配对之类
+            has_host = False
+        if not has_host:
+            base = ""            # 解析不出主机 → 当作没设，走官方来源
     _MIRROR_BASE = base
 
 
@@ -406,7 +428,10 @@ def download_aligner(model_dir: Path, progress_cb=None):
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     dest = model_dir / _FA_BIN_NAME
-    if _file_is_real(dest):
+    # 与 quick_check_aligner 同一口径（含 100MB 下限）：此前这里只看「存在」，
+    # quick_check 判残缺 → 触发下载 → 下载入口又判「已存在」直接返回，残档
+    # 永远补不完。残缺的落到 _download_file 按 .part 续传。
+    if _gguf_is_real(dest):
         if progress_cb:
             progress_cb(1.0, "时间轴对齐模型已存在")
         return
@@ -566,15 +591,18 @@ def crispasr_version() -> str:
             resp = urllib.request.urlopen(req, timeout=_CRISPASR_API_TIMEOUT,
                                           context=_ssl_ctx())
         except urllib.error.URLError as e:
-            # 证书验证失败（企业代理重签 TLS）→ 降级不验证重试（GitHub API
-            # 固定可信主机）；其他网络错误原样抛出走 fallback。
+            # 证书验证失败（企业代理重签 TLS）→ 仅在使用者显式允许时降级重试
+            # （版本号没有哈希保护，被篡改即可把人钉在任意旧版本上、反复重下）。
+            # 其他网络错误原样抛出走 fallback。
             reason = getattr(e, "reason", None)
             is_cert = isinstance(reason, ssl.SSLCertVerificationError) or \
                 "CERTIFICATE_VERIFY_FAILED" in str(reason)
             if not is_cert:
                 raise
+            if not _tls_insecure_ok():
+                raise
             from applog import log_warn
-            log_warn("GitHub API 证书验证失败，降级为不验证查询版本")
+            log_warn("GitHub API 证书验证失败，按设置降级为不验证查询版本")
             resp = urllib.request.urlopen(req, timeout=_CRISPASR_API_TIMEOUT,
                                           context=_ssl_ctx_unverified())
         with resp:
@@ -862,9 +890,11 @@ def recommend_crispasr_variant(hw: dict | None = None) -> dict:
     on_win  = _sys.platform == "win32"
 
     # NVIDIA 使用者可选的 CUDA 版本：驱动够新才给 13，否则 12（仅 Windows）。
+    # 驱动版本查不到（nvidia-smi 不可用等）时无从证明够新 → 按 12 处理：不能
+    # 默认把人往 543MB 的 CUDA 13 包上推，驱动不够时那个后端根本起不来。
     cuda_key = None
     if has_nv and on_win:
-        cuda_key = "cuda13" if (drv is None or drv >= _CUDA13_MIN_DRIVER) else "cuda12"
+        cuda_key = "cuda13" if (drv is not None and drv >= _CUDA13_MIN_DRIVER) else "cuda12"
 
     # 推荐：NVIDIA（Windows）→ CUDA；其余 → Vulkan
     recommended = cuda_key if has_nv and cuda_key else _CRISPASR_DEFAULT_VARIANT
@@ -936,10 +966,13 @@ def whisper_ggml_filename(size: str) -> str:
 
 def quick_check_whisper_ggml(crispasr_dir: Path,
                              size: str = _WHISPER_DEFAULT_SIZE) -> bool:
-    """指定尺寸的 OpenAI Whisper GGML 是否存在（排除 LFS pointer）。"""
-    fname = whisper_ggml_filename(size)
-    d = Path(crispasr_dir)
-    return _file_is_real(d / fname) or any(_file_is_real(p) for p in d.glob(f"**/{fname}"))
+    """指定尺寸的 OpenAI Whisper GGML 是否就位于 crispasr_dir（排除 LFS pointer）。
+
+    只看根目录：引擎加载、download_whisper_ggml、missing_files_whisper_ggml 用的
+    都是 crispasr_dir/<fname>。旧实现还递归找子目录——模型只在某个子目录里时，
+    这里报「已就绪」、加载时就不下载，随后因根目录没有文件而失败。
+    """
+    return _file_is_real(Path(crispasr_dir) / whisper_ggml_filename(size))
 
 
 def download_whisper_ggml(crispasr_dir: Path,
@@ -1028,7 +1061,7 @@ def download_crispasr_core(crispasr_dir: Path, progress_cb=None,
     from instance_lock import FileLock
     lock = FileLock.named("crispasr-core", timeout=_XPROC_LOCK_WAIT_SECS)
     if not lock.acquire():
-        raise RuntimeError("另一个实例正在解压 CrispASR 核心，请等它完成后重试。")
+        raise _lock_refused(lock, "另一个实例正在解压 CrispASR 核心，请等它完成后重试。")
     try:
         return _download_crispasr_core_locked(crispasr_dir, progress_cb, variant)
     finally:
@@ -1124,7 +1157,7 @@ def download_ffmpeg(dest_dir: Path, progress_cb=None):
     from instance_lock import FileLock
     lock = FileLock.named("ffmpeg", timeout=_XPROC_LOCK_WAIT_SECS)
     if not lock.acquire():
-        raise RuntimeError("另一个实例正在准备 ffmpeg，请稍后重试。")
+        raise _lock_refused(lock, "另一个实例正在准备 ffmpeg，请稍后重试。")
     try:
         return _download_ffmpeg_locked(dest_dir, progress_cb)
     finally:
@@ -1152,7 +1185,10 @@ def _download_ffmpeg_locked(dest_dir: Path, progress_cb=None):
                 f"下载 ffmpeg…  {done/1_048_576:.0f} / {total_b/1_048_576:.0f} MB",
             )
 
-    with tempfile.TemporaryDirectory() as td:
+    # ignore_cleanup_errors：与 CrispASR 核心同一理由——杀软常对刚解压出的
+    # ffmpeg.exe 短暂加锁，退出清理抛 PermissionError；此时 exe 其实已装好，
+    # 不该把一次成功的安装报成失败。
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         zpath = Path(td) / "ffmpeg.zip"
         _download_file(_FFMPEG_ZIP_URL, zpath, progress_cb=_cb)
         if progress_cb:
@@ -1479,8 +1515,13 @@ def quick_check(model_dir: Path) -> bool:
     return True
 
 
-def full_verify(model_dir: Path, progress_cb=None) -> tuple[bool, str]:
-    """存在 + SHA256 完整验证。"""
+def full_verify(model_dir: Path, progress_cb=None,
+                purge_bad: bool = False) -> tuple[bool, str]:
+    """存在 + SHA256 完整验证。
+
+    purge_bad=True：把哈希不符的文件（连同 .part）删掉再返回失败——随后的
+    download_all 只下「不存在」的文件，不删就等于「正在重新下载」是句空话。
+    """
     ov_dir, vad_path = _get_paths(model_dir)
     if not _file_is_real(vad_path):
         return False, f"遗失：{vad_path.name}"
@@ -1500,7 +1541,10 @@ def full_verify(model_dir: Path, progress_cb=None) -> tuple[bool, str]:
 
         actual = _sha256(fpath, _inner)
         if actual != expected:
-            return False, f"{fname} 哈希不符（文件可能损坏）"
+            if purge_bad:
+                _discard(fpath, fpath.with_name(fpath.name + ".part"))
+            return False, (f"{fname} 哈希不符（文件可能损坏"
+                           f"{'，已删除、将重新下载' if purge_bad else ''}）")
 
     if progress_cb:
         progress_cb(1.0, "✅ 所有模型完整")
@@ -1579,6 +1623,44 @@ def crispasr_core_issue(crispasr_dir: Path, variant: str | None = None) -> str:
 # 直接 HTTP 下载（断点续传）
 # ══════════════════════════════════════════════════════════════════════
 
+def _lock_refused(lock, busy_msg: str) -> RuntimeError:
+    """acquire 失败时的报错。
+
+    锁文件本身打不开（state 目录不可写）≠ 已被别的实例占用：FileLock 会把
+    前者标在 unavailable 上，这里据此给出对的提示，别让人对着空气排查并发。
+    """
+    if getattr(lock, "unavailable", False):
+        return RuntimeError(
+            "下载锁目录不可写（state 目录下的 locks/），无法做跨进程互斥。"
+            "请检查该目录权限，或用环境变量 STTMINITOOL_STATE_DIR 指到可写位置。")
+    return RuntimeError(busy_msg)
+
+
+def _discard(dest: Path, part: Path) -> None:
+    """删掉下载产物与残档（截断／校验失败时调用；删不掉也不挡住报错）。"""
+    for p in (part, dest):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _promote(part: Path, dest: Path) -> None:
+    """校验通过的 .part 原子替换成正式文件（没有 .part 时无事可做）。
+
+    用 instance_lock.atomic_replace：Windows 上杀软可能正扫着刚写完的文件，
+    瞬时 EACCES/EPERM/EBUSY 重试掉即可，不该让一次已完整的下载报失败。
+    """
+    if not part.exists():
+        return
+    try:
+        from instance_lock import atomic_replace
+        atomic_replace(str(part), str(dest))
+    except ImportError:
+        import os
+        os.replace(part, dest)
+
+
 def _download_file(url: str, dest: Path, progress_cb=None,
                    pin_scope: Path | None = None):
     """下载单一文件（跨进程互斥；实作见 _download_file_impl）。
@@ -1593,7 +1675,7 @@ def _download_file(url: str, dest: Path, progress_cb=None,
         return _download_file_impl(url, dest, progress_cb, pin_scope)
     lock = FileLock.for_artifact(dest, timeout=_XPROC_LOCK_WAIT_SECS)
     if not lock.acquire():
-        raise RuntimeError(f"另一个实例正在下载 {Path(dest).name}，请等它完成后重试。")
+        raise _lock_refused(lock, f"另一个实例正在下载 {Path(dest).name}，请等它完成后重试。")
     try:
         return _download_file_impl(url, dest, progress_cb, pin_scope)
     finally:
@@ -1607,19 +1689,26 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     progress_cb(done_bytes: int, total_bytes: int)
 
     完整性校验（依序）：
+      0. 未下完的内容只落 <dest>.part，长度与哈希都通过才原子替换成 dest——
+         正式路径上出现的文件一定是校验过的；
       1. Content-Length 对账——连接中断的静默截断 → 删残档抛错；
       2. SHA256 对账——有清单哈希（HF 模型/可执行档）或 TOFU pin
          （CrispASR 核心 zip，经 pin_scope 传入）时，下载后整档算哈希，
          不符即删残档抛错；
-      3. TLS 降级为不验证只允许固定可信主机，且无哈希保护时在日志
-         显式警告来源身份未验证。
+      3. TLS 降级为不验证只允许固定可信主机，且默认只对「有哈希保护」的
+         下载开放；无哈希保护的须使用者显式开启（set_tls_insecure）。
 
     pin_scope: TOFU pin 存放目录（无清单哈希的可执行件用）；None 不启用。
     """
+    import os
     from applog import log_download, log_error, log_warn
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    existing = dest.stat().st_size if dest.exists() else 0
+    dest = Path(dest)
+    # 旧实现直接往 dest 写：连接被重置／进程被杀（关窗即 os._exit）时残档留在
+    # 最终路径，而各 download_* 入口与 quick_check_* 只看存在性 → 残档被永久
+    # 当成「已下载」，既不再续传也不再校验（实测 0 字节残留也通过）。
+    part = dest.with_name(dest.name + ".part")
 
     # 哈希键 / pin 键从原始 URL 推导（逻辑身份）；镜像改写只换域名不影响键
     sha_key = _sha_key_for_url(url)
@@ -1627,6 +1716,20 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     if expected is None and pin_scope is not None:
         expected = _load_pin(pin_scope, url)
     pin_url = url   # pin 按原始 URL 键存（镜像改写后域名会变）
+
+    # 续传起点只认 .part。正式路径上已有文件只可能是旧版留下的残档（或
+    # git clone 未装 git-lfs 时的 LFS 指针）：指针直接删掉重下——旧实现会从
+    # 指针末尾「续传」，把真文件接在 130 字节指针文本后面；其余先按「可能已
+    # 完整」发 Range 探一次：服务器回 416 即已完整（有哈希就顺手核对），
+    # 回 206 才把它改名成 .part 续写。
+    existing = part.stat().st_size if part.exists() else 0
+    legacy = False
+    if existing == 0 and dest.exists():
+        if not _file_is_real(dest):
+            _discard(dest, part)
+        else:
+            legacy = True
+            existing = dest.stat().st_size
 
     url = _apply_mirror(url)   # 套用镜像站改写（若有设置）
     req = urllib.request.Request(url, headers={"User-Agent": _UA})
@@ -1637,22 +1740,21 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
         resp = urllib.request.urlopen(req, timeout=30, context=_ssl_ctx())
     except urllib.error.HTTPError as e:
         if e.code == 416:
-            # 416 Range Not Satisfiable = 服务器按 existing 判断文件已完整。
+            # 416 Range Not Satisfiable = 服务器按 existing 判断本地内容已完整。
             # 有清单哈希/pin 时顺手核对一次——历史中断留下的「恰好完整」
             # 残档这里是最后防线；无哈希可比时维持原行为直接放行。
-            if expected is not None and dest.exists():
-                actual = _sha256(dest)
-                if actual != expected:
-                    try:
-                        dest.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    log_error(f"{dest.name} SHA256 校验不符（已删除残档）",
-                              exc=None)
-                    raise RuntimeError(
-                        f"{dest.name} 的 SHA256 与预期不符"
-                        f"（可能被篡改或此前下载损坏，残档已删除）。")
-                log_download(f"{dest.name}: SHA256 OK (already complete)")
+            if existing > 0:
+                if expected is not None:
+                    actual = _sha256(part if part.exists() else dest)
+                    if actual != expected:
+                        _discard(dest, part)
+                        log_error(f"{dest.name} SHA256 校验不符（已删除残档）",
+                                  exc=None)
+                        raise RuntimeError(
+                            f"{dest.name} 的 SHA256 与预期值不符"
+                            f"（可能被篡改或此前下载损坏，残档已删除）。")
+                    log_download(f"{dest.name}: SHA256 OK (already complete)")
+                _promote(part, dest)
             return
         raise
     except urllib.error.URLError as e:
@@ -1669,12 +1771,25 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
         # 名单内）保持强制验证，证书失败原样抛错，绝不静默放行。
         if _url_host(url) not in _TLS_FALLBACK_HOSTS:
             raise
+        # 「证书验证失败」本身正是中间人可主动制造的现象：无哈希保护的下载
+        # 一旦自动降级，攻击者就能原样替换内容（首次下载的 CrispASR 核心
+        # zip 是 TOFU、尚无 pin；OpenVINO 的 xml/vocab 等小文件不在清单里）。
+        # 默认只对「有清单哈希或 pin」的下载自动降级——完整性由 SHA256 保证；
+        # 其余必须使用者显式开启（设置里的「允许证书不受信任时继续下载」）。
+        if expected is None and not _tls_insecure_ok():
+            log_error("HTTPS 证书验证失败，且该文件没有哈希保护，已拒绝自动降级："
+                      f"{url}", exc=None)
+            raise RuntimeError(
+                "HTTPS 证书验证失败（企业／校园网的 HTTPS 代理重签了证书，或网络"
+                "被劫持）。这个文件没有哈希校验保护，为防止被替换，不再自动改为"
+                "「不验证」下载。确认所在网络可信后，可在设置里开启「允许证书不受"
+                "信任时继续下载」再重试。") from e
         if expected:
             log_warn(f"HTTPS 证书验证失败，降级为不验证下载：{url}"
                      f"（完整性由下载后 SHA256 校验保证）")
         else:
-            log_warn(f"HTTPS 证书验证失败，降级为不验证下载：{url}"
-                     f"（⚠ 无哈希清单/pin，本次无法验证来源身份）")
+            log_warn(f"HTTPS 证书验证失败，按设置降级为不验证下载：{url}"
+                     f"（⚠ 无哈希清单/pin，来源身份未经验证）")
         resp = urllib.request.urlopen(req, timeout=30,
                                       context=_ssl_ctx_unverified())
 
@@ -1684,13 +1799,17 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     mode = "ab" if existing > 0 and resp.status == 206 else "wb"
     if mode == "wb":
         existing = 0
+    elif legacy:
+        # 服务器确认还有后续字节 → 正式路径上的是旧版残档：改名成 .part 续写
+        os.replace(dest, part)
+        legacy = False
     # total 必须在 existing 归零之后计算：服务器忽略 Range 返回 200 完整内容时，
     # Content-Length 即全文件大小，残档大小不能重复计入（否则对账必失败、误删完整文件）。
     total = existing + content_length if content_length else 0
 
     done = existing
     try:
-        with open(dest, mode) as f:
+        with open(part, mode) as f:
             while True:
                 chunk = resp.read(1 << 16)   # 64 KB
                 if not chunk:
@@ -1705,11 +1824,10 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     # ── 完整性对账 ────────────────────────────────────────────────
     #   服务器有声明长度且收到的字节数不符 → 连接中断的静默截断。
     #   删除残档（下次重下）并抛错；断点续传场景 done 应等于 total。
+    #   （读循环中途抛异常——连接重置／超时——时不走这里：.part 留着下次续传，
+    #   正式路径上本来就没有文件，不会被误当成已下载。）
     if total and done != total:
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _discard(dest, part)
         log_error(f"下载完整性校验失败（已删除残档）", exc=None)
         log_download(f"{dest.name}: received {done}/{total} bytes — file removed")
         raise RuntimeError(
@@ -1719,12 +1837,9 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     # ── SHA256 校验 / TOFU pin ────────────────────────────────────
     if expected:
         log_download(f"{dest.name}: verifying SHA256…")
-        actual = _sha256(dest)
+        actual = _sha256(part)
         if actual != expected:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _discard(dest, part)
             log_error(f"{dest.name} SHA256 校验不符（已删除残档）", exc=None)
             raise RuntimeError(
                 f"{dest.name} 的 SHA256 与预期值不符"
@@ -1734,13 +1849,10 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
     elif pin_scope is not None and done > 0:
         # TOFU：无官方哈希的可执行件（CrispASR 核心 zip），首次成功下载
         # 记录 pin；此后同 URL 再下载必须吻合，防止内容被静默替换。
-        actual = _sha256(dest)
+        actual = _sha256(part)
         prev = _load_pin(pin_scope, pin_url)
         if prev and prev != actual:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _discard(dest, part)
             log_error(f"{dest.name} 与首次下载记录的 SHA256 不符（已删除残档）",
                       exc=None)
             raise RuntimeError(
@@ -1748,6 +1860,8 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
                 f"（来源内容已变化或下载损坏，残档已删除）。")
         if not prev:
             _save_pin(pin_scope, pin_url, actual)
+    # 全部对账通过 → 正式文件此刻才出现
+    _promote(part, dest)
     log_download(f"{dest.name}: download OK ({done/1_048_576:.1f} MB)")
 
 
@@ -1869,7 +1983,8 @@ if __name__ == "__main__":
 
     if quick_check(model_dir):
         _safe_print("所有文件存在，正在验证哈希…")
-        ok, msg = full_verify(model_dir, progress_cb=_cli_bar)
+        ok, msg = full_verify(model_dir, progress_cb=_cli_bar,
+                              purge_bad=not check_only)
         _safe_print()
         if ok:
             _safe_print("✅ 模型完整，无需下载")

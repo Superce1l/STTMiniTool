@@ -5,9 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>语音识别小工具</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<!-- 字体随程序内置（Space Grotesk / Noto Sans SC / Space Mono，均为 SIL OFL 1.1）：
+     fonts.css 由 scripts/fetch_fonts.py 生成，字体文件在 fonts/，随 webview/ 一起打包。
+     此前每次启动从 fonts.googleapis.com 现取——不可达（被墙、断网）时首屏要等到请求
+     超时才画出来，离线也用不了。 -->
+<link rel="stylesheet" href="css/fonts.css?v=1">
 <link rel="stylesheet" href="css/app.css?v=10">
 </head>
 <body>
@@ -231,10 +233,12 @@
         <div id="health-panel" class="health-panel"></div>
 
         <!-- ── 检测到的设备（选择引擎前先看硬件）── -->
+        <!-- 列表由 js/views/modelView.js renderModel 依 /api/devices 填充。这里原先
+             写死两行示例硬件（Ryzen 5 9600X / RTX 4070）当占位——检测完成前、或
+             检测失败时，界面显示的是一台并不存在的机器。 -->
         <div class="sec-title" data-i18n="model.devices">检测到的设备</div>
         <div class="dev-list" id="dev-list">
-          <div class="dev"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span><span class="nm">CPU · AMD Ryzen 5 9600X 6-Core</span><span class="vram" data-i18n="model.inUse">使用中</span></div>
-          <div class="dev"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 18v2M18 18v2"/></svg></span><span class="nm">GPU · NVIDIA GeForce RTX 4070</span><span class="vram" data-i18n="dev.sampleVram">8.0 GB 可用</span></div>
+          <div class="dev"><span class="nm" data-i18n="model.checking">检查中…</span></div>
         </div>
 
         <!-- ── 推理引擎 + 模型（先选引擎，再选模型）── -->
@@ -296,6 +300,8 @@
             </select></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.mirror">HuggingFace 镜像站</div><div class="d" data-i18n="set.mirrorDesc">下载模型较慢时可改用镜像</div></div>
             <input class="input mono" id="set-mirror" placeholder="hf-mirror.com" style="width:200px;max-width:100%"></div>
+          <div class="row"><div class="label"><div class="t" data-i18n="set.tlsInsecure">允许证书不受信任时继续下载</div><div class="d" data-i18n="set.tlsInsecureDesc">仅在公司代理、杀毒软件替换证书等导致下载失败时开启。开启后，没有哈希校验的文件不再验证服务器身份；有哈希校验的文件仍会核对。</div></div>
+            <label class="switch"><input type="checkbox" id="set-tls-insecure"><span class="track"></span></label></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.ffmpeg">FFmpeg 路径</div><div class="d" data-i18n="set.ffmpegDesc">处理视频音轨所需（留空则需要时自动下载）</div></div>
             <div class="with-browse"><input class="input mono" id="set-ffmpeg" data-i18n-ph="set.ffmpegPh" placeholder="（留空＝自动检测／需要时下载）" style="width:240px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-ffmpeg-browse" data-i18n="common.browse">浏览…</button><span class="chip chip-muted" id="ff-detected" hidden data-i18n="set.detected">已检测</span></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.theme">外观主题</div></div>
@@ -315,8 +321,8 @@
 </div>
 
 <input id="hidden-file" type="file" accept="audio/*,video/*" multiple style="display:none">
-<script src="js/bridge.js?v=8"></script>   <!-- classic：全局 QwenAPI（未改，版本保持） -->
-<script src="js/i18n.js?v=9"></script>     <!-- classic：全局 I18N（data-i18n apply 消费面广，不迁移；未改，版本保持） -->
+<script src="js/bridge.js?v=9"></script>   <!-- classic：全局 QwenAPI -->
+<script src="js/i18n.js?v=10"></script>    <!-- classic：全局 I18N（data-i18n apply 消费面广，不迁移） -->
 <script type="module" src="js/main.js"></script>  <!-- ESM 入口：state → util → views/modelView → appCore；util.js 不再单独引入（改由 ESM import） -->
 
 </body>

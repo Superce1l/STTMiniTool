@@ -19,7 +19,10 @@
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +30,9 @@ import numpy as np
 from engine_types import CREATE_NO_WINDOW as _CREATE_NO_WINDOW   # 子进程样板收敛处
 
 SR = 16000   # 对外契约即 16k mono；与 common.SAMPLE_RATE 同值（保持本模块原名）
+# ffmpeg 转码超时：与切片 ffmpeg（transcription_service）同口径。正常转码远用不到，
+# 只防 ffmpeg 挂死把整条转录永久卡住。
+_FFMPEG_TIMEOUT_SECS = 1800
 
 
 def _resample(data: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
@@ -56,22 +62,32 @@ def _to_mono(data: np.ndarray) -> np.ndarray:
 
 
 def _ffmpeg_to_wav(path: Path) -> Path | None:
-    """soundfile 读不了时，用 ffmpeg 转 16k 单声道 wav，回临时路径。"""
+    """soundfile 读不了时，用 ffmpeg 转 16k 单声道 wav，回临时路径。
+
+    wav 写在独占的临时目录（aio_*）里，调用端读完须删掉整个目录（见
+    load_audio_16k_mono）。失败不留目录。
+    """
     try:
-        import subprocess
-        import tempfile
         from ffmpeg_utils import find_ffmpeg
         ff = find_ffmpeg()
         if not ff:
             return None
-        out = Path(tempfile.mkdtemp(prefix="aio_")) / "audio.wav"
-        subprocess.run(
-            [str(ff), "-y", "-i", str(path), "-vn", "-ac", "1",
-             "-ar", str(SR), "-f", "wav", str(out)],
-            check=True, capture_output=True,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        return out if out.exists() else None
+        out_dir = Path(tempfile.mkdtemp(prefix="aio_"))
+        out = out_dir / "audio.wav"
+        try:
+            subprocess.run(
+                [str(ff), "-y", "-i", str(path), "-vn", "-ac", "1",
+                 "-ar", str(SR), "-f", "wav", str(out)],
+                check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT_SECS,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except BaseException:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+        if out.exists():
+            return out
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return None
     except Exception:
         return None
 
@@ -91,7 +107,12 @@ def load_audio_16k_mono(path, target_sr: int = SR):
         wav = _ffmpeg_to_wav(p)
         if wav is None:
             raise
-        data, sr = sf.read(str(wav), dtype="float32", always_2d=False)
+        try:
+            data, sr = sf.read(str(wav), dtype="float32", always_2d=False)
+        finally:
+            # 旧实现读完就丢：每个 soundfile 读不了的文件（m4a/aac/wma…）在
+            # %TEMP% 漏一个 aio_* 目录，连 16k wav 一起常驻。
+            shutil.rmtree(wav.parent, ignore_errors=True)
         data = _to_mono(data)
     if sr != target_sr:
         data = _resample(data, sr, target_sr)

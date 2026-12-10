@@ -250,7 +250,10 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   function renderQueue() {
     const panel = $("#queue-panel"), list = $("#queue-list"), sum = $("#queue-sum");
     if (!panel || !list) return;
-    if (!queueJobs.length && !uploading.length) {
+    // 队列已暂停时面板保持可见：可见任务可能一个都没有（被暂停的是录音分段的
+    // 隐藏任务），但「继续」按钮必须露出来——否则新一轮录音的分段会一直卡在
+    // 「排队中」，而界面上没有任何入口可以恢复。
+    if (!queueJobs.length && !uploading.length && !queuePaused) {
       panel.hidden = true;
       list.innerHTML = "";
       if (sum) sum.textContent = "";
@@ -266,7 +269,8 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
       sum.textContent = runningJob
         ? T("queue.sumRunning", "运行中 1 · 排队 {n}", { n: queueJobs.filter(j => j.state === "queued").length })
         : (queueJobs.length ? T("queue.sumIdle", "{n} 个任务", { n: queueJobs.length })
-                             : T("queue.uploading", "上传中…"));
+                            : (uploading.length ? T("queue.uploading", "上传中…")
+                                                : T("queue.stPaused", "已暂停")));
       sum.classList.toggle("paused", queuePaused);
       sum.title = queuePaused ? T("queue.pausedHint", "队列已暂停（刷新/断连自动暂停），点「继续」接着跑") : "";
     }
@@ -470,6 +474,15 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     if (!ev) return;
     if (ev.kind === "cleared") { refreshQueue(); return; }
     if (!ev.id) return;
+    // hidden：录音分段的临时任务，不进面板（与 applyQueueSnapshot 的过滤同口径）。
+    // 旧实现照样 upsert——面板里闪出一条 recording.webm、识别完把这段录音结果
+    // 顶到音频页、失败时在音频页日志留一行；它的 queued 事件还会把「队列已
+    // 暂停」清掉（「继续」按钮随之消失，而队列其实还停着）。只认 paused：
+    // 录音分段被暂停 = 整个队列被暂停，恢复入口要露出来。
+    if (ev.meta && ev.meta.hidden) {
+      if (ev.kind === "paused") { queuePaused = true; renderQueue(); }
+      return;
+    }
     if (ev.kind === "paused") queuePaused = true;
     else if (ev.kind === "queued" || ev.kind === "started") queuePaused = false;
     upsertJob(ev);
@@ -546,9 +559,10 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   // 转录
   // SSE 断线/恢复提示：模型加载进度归模型页；队列任务的进度由队列行显示。
   // （音频页原先还有一条全局进度条，与队列行的进度条重复，已移除。）
-  // 仅任务进行中才提示，空闲断线不打扰（EventSource 自己会重连）。
+  // 仅任务进行中才提示，空闲断线不打扰（EventSource 自己会重连）。录音进行中
+  // 也算「有任务」：分段识别要靠这条连接回结果（分段任务本身不进 queueJobs）。
   function connHint(status) {
-    if (!(queueBusy() || state.modelLoading)) return;
+    if (!(queueBusy() || state.REC.on || state.modelLoading)) return;
     if (state.modelLoading) {
       if (status) $("#model-prog-status").textContent = status;
       return;
@@ -2040,6 +2054,8 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     $("#set-mirror").value = s.mirror || "";
     $("#set-ffmpeg").value = s.ffmpeg || "";
     $("#set-model-dir").value = s.modelDir || "";
+    // 证书开关（后端 tls_allow_unverified）：安全相关，只认后端回的布尔值
+    const tlsSw = $("#set-tls-insecure"); if (tlsSw) tlsSw.checked = !!s.tlsInsecure;
     // 时间轴对齐精度（crisp_fa_quant；未知值回默认 q5，与后端口径一致）
     const faQ = s.faQuant || "q5";
     if ([...$("#set-fa-quant").options].some(o => o.value === faQ)) $("#set-fa-quant").value = faQ;
@@ -2209,66 +2225,99 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     } catch (e) { /* 列举失败 → 保留默认选项 */ }
   }
 
+  // getUserMedia 可能停在授权弹窗上很久：期间 state.REC.on 还是 false，按钮再点
+  // 一下就进第二次 startRec——两路音讯流、两个 AudioContext / 计时器，state.REC
+  // 被后一次整体覆盖，前一路的麦克风再也关不掉。
+  let recStarting = false;
+
   async function startRec() {
+    if (state.REC.on || recStarting) return;
     if (!recSupported()) { recNote(T("record.noApi", "此环境不支持录音 API。"), true); return; }
-    // 依选定的麦克风建立音讯约束（空值 → 系统默认设备）。
-    const micId = $("#rec-mic") ? $("#rec-mic").value : "";
-    const audioConstraint = { echoCancellation: true, noiseSuppression: true };
-    if (micId) audioConstraint.deviceId = { exact: micId };
+    recStarting = true;
     try {
-      state.REC.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
-    } catch (err) {
-      // 被拒 / 无设备 → 页核显示权限指引，不只丢一行错误
-      const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
-      recNote((denied ? T("record.denied", "麦克风权限被拒。") : T("record.micFail", "无法取得麦克风：")) + (err.message || err), true);
+      // 依选定的麦克风建立音讯约束（空值 → 系统默认设备）。
+      const micId = $("#rec-mic") ? $("#rec-mic").value : "";
+      const audioConstraint = { echoCancellation: true, noiseSuppression: true };
+      if (micId) audioConstraint.deviceId = { exact: micId };
+      try {
+        state.REC.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      } catch (err) {
+        // 被拒 / 无设备 → 页核显示权限指引，不只丢一行错误
+        const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
+        recNote((denied ? T("record.denied", "麦克风权限被拒。") : T("record.micFail", "无法取得麦克风：")) + (err.message || err), true);
+        refreshMicPerm();
+        if (denied && $("#rec-perm-help")) $("#rec-perm-help").hidden = false;
+        return;
+      }
+      enumerateMics();    // 授权后重新列举 → 取得真实设备名称
       refreshMicPerm();
-      if (denied && $("#rec-perm-help")) $("#rec-perm-help").hidden = false;
-      return;
-    }
-    enumerateMics();    // 授权后重新列举 → 取得真实设备名称
-    refreshMicPerm();
-    state.REC.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const src = state.REC.ctx.createMediaStreamSource(state.REC.stream);
-    state.REC.analyser = state.REC.ctx.createAnalyser(); state.REC.analyser.fftSize = 1024;
-    src.connect(state.REC.analyser);
-    state.REC.on = true; state.REC.sec = 0;
-    state.REC.recStart = Date.now();      // 真实时间轴基准：段起止=录音内的真实秒数
-    API.recordState(true);          // 同步后端：录音中 → 关窗需确认
-    $("#rec-btn").classList.add("recording");
-    const lw = $("#rec-live-wave"); lw.hidden = false;
-    lw.innerHTML = Array.from({ length: 28 }, () => `<div class="b" style="height:4px"></div>`).join("");
-    $("#rec-timer").textContent = "00:00";
-    state.REC.timer = setInterval(() => { state.REC.sec++; $("#rec-timer").textContent = STTUtil.fmtClock(state.REC.sec); }, 1000);
-    recNote(T("record.listening", "聆听中…说完停顿约 2 秒会自动识别；再按一次结束并完成最后一段。"));
-    startSeg(); monitor();
+      state.REC.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = state.REC.ctx.createMediaStreamSource(state.REC.stream);
+      state.REC.analyser = state.REC.ctx.createAnalyser(); state.REC.analyser.fftSize = 1024;
+      src.connect(state.REC.analyser);
+      state.REC.on = true; state.REC.sec = 0;
+      state.REC.recStart = Date.now();      // 真实时间轴基准：段起止=录音内的真实秒数
+      API.recordState(true);          // 同步后端：录音中 → 关窗需确认
+      $("#rec-btn").classList.add("recording");
+      const lw = $("#rec-live-wave"); lw.hidden = false;
+      lw.innerHTML = Array.from({ length: 28 }, () => `<div class="b" style="height:4px"></div>`).join("");
+      $("#rec-timer").textContent = "00:00";
+      state.REC.timer = setInterval(() => { state.REC.sec++; $("#rec-timer").textContent = STTUtil.fmtClock(state.REC.sec); }, 1000);
+      recNote(T("record.listening", "聆听中…说完停顿约 2 秒会自动识别；再按一次结束并完成最后一段。"));
+      startSeg(); monitor();
+    } finally { recStarting = false; }
   }
   function recElapsed() { return state.REC.recStart ? (Date.now() - state.REC.recStart) / 1000 : 0; }
   function startSeg() {
-    state.REC.chunks = []; state.REC.speech = false; state.REC.silentSince = 0; state.REC.segStart = Date.now();
-    state.REC.segStartElapsed = recElapsed();   // 本段在录音里的真实起点
+    const rec = state.REC;
+    rec.chunks = []; rec.speech = false; rec.silentSince = 0; rec.segStart = Date.now();
+    rec.segStartElapsed = recElapsed();   // 本段在录音里的真实起点
     const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
       .find(m => MediaRecorder.isTypeSupported(m)) || "";
-    state.REC.recorder = mime ? new MediaRecorder(state.REC.stream, { mimeType: mime })
-                        : new MediaRecorder(state.REC.stream);
-    state.REC.recorder.ondataavailable = e => { if (e.data && e.data.size) state.REC.chunks.push(e.data); };
-    state.REC.recorder.onstop = onSegStop;
-    state.REC.recorder.start();
+    const recorder = mime ? new MediaRecorder(rec.stream, { mimeType: mime })
+                          : new MediaRecorder(rec.stream);
+    // 每段的缓冲、时间轴、「说过话」都绑在它自己的 recorder 上。共享的 state.REC.*
+    // 会被下一轮 startSeg 改写，晚到的 onstop 再去读它们，拿到的就是下一段（甚至
+    // 下一轮录音）的数据：旧实现在「停止后立刻再按开始」时，旧 recorder 的 stop
+    // 事件晚到，用新一轮的 chunks/segStart 算出「时长≈0」把收尾段丢掉，还再起一个
+    // recorder 把正在录的那个顶成孤儿（永远不被 stop）。
+    const seg = { recorder, chunks: rec.chunks, startAt: rec.segStart,
+                  t0: rec.segStartElapsed, speech: false, t1: 0,
+                  stream: rec.stream, ctx: rec.ctx };
+    rec.seg = seg;
+    rec.recorder = recorder;
+    recorder.ondataavailable = e => { if (e.data && e.data.size) seg.chunks.push(e.data); };
+    recorder.onstop = () => onSegStop(seg);
+    recorder.start();
   }
   function cutSeg() {
-    if (state.REC.recorder && state.REC.recorder.state === "recording") {
-      state.REC.segEndElapsed = recElapsed();   // 录制媒体止于 stop() 调用时刻
-      state.REC.recorder.stop();
+    const rec = state.REC, seg = rec.seg;
+    if (seg && seg.recorder && seg.recorder.state === "recording") {
+      seg.t1 = recElapsed();          // 录制媒体止于 stop() 调用时刻
+      seg.speech = rec.speech;        // 到此刻为止是否说过话（之后的 monitor 不再改它）
+      rec.segEndElapsed = seg.t1;
+      seg.recorder.stop();
     }
   }
-  async function onSegStop() {
-    const dur = Date.now() - state.REC.segStart;
-    const blob = new Blob(state.REC.chunks, { type: state.REC.chunks[0] ? state.REC.chunks[0].type : "audio/webm" });
-    const ok = state.REC.speech && dur >= MIN_SEG_MS && blob.size > 1200;
+  async function onSegStop(seg) {
+    const rec = state.REC;
+    const dur = Date.now() - seg.startAt;
+    const blob = new Blob(seg.chunks, { type: seg.chunks[0] ? seg.chunks[0].type : "audio/webm" });
+    const spoke = seg.speech || (rec.seg === seg && rec.speech);   // 未经 cutSeg 就停了（音轨被系统结束）时取现值
+    const ok = spoke && dur >= MIN_SEG_MS && blob.size > 1200;
     // 真实时间轴：本段起点=开录时刻、终点=切段时刻（静音间隔如实留白），
     // 导出的 SRT 可直接用于同步（旧版固定 5s 顺排，时间轴是假的）。
-    const t0 = state.REC.segStartElapsed || 0;
-    const t1 = Math.max(t0 + 0.5, state.REC.segEndElapsed || recElapsed());
-    if (state.REC.on) startSeg(); else teardownRec();    // 先续录，避免上传期间漏话
+    const t0 = seg.t0 || 0;
+    const t1 = Math.max(t0 + 0.5, seg.t1 || recElapsed());
+    if (rec.seg === seg) {
+      // 仍是当前段 → 续录或收尾（先续录，避免上传期间漏话）
+      if (rec.on) startSeg(); else teardownRec();
+    } else if (seg.stream !== rec.stream) {
+      // 否则：这段已被新一轮录音顶替（见 startSeg）——只上传它自己的音频，不碰
+      // 新一轮的状态；但旧会话的音讯流 / AudioContext 要在这里释放：共享的
+      // state.REC 已指向新会话，没人认领它们的话麦克风会一直开着。
+      releaseRec(seg.stream, seg.ctx);
+    }
     if (ok) {
       // 串行 + 等队列空闲后再发（录音分段不能丢，也不能与队列任务抢识别 gate）
       recTxChain = recTxChain.then(async () => {
@@ -2314,10 +2363,18 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     recNote(T("record.stopped", "已停止。"));
     cutSeg();    // 收尾段（onSegStop 会上传并 teardown）
   }
+  // 释放一路音讯流与它的 AudioContext（系统托盘的录音指示灯随之熄灭）
+  function releaseRec(stream, ctx) {
+    try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    try {
+      const p = ctx && ctx.close();      // 返回 Promise：同步 try 接不住它的 reject
+      if (p && p.catch) p.catch(() => {});
+    } catch (e) {}
+  }
   function teardownRec() {
-    try { state.REC.stream && state.REC.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
-    try { state.REC.ctx && state.REC.ctx.close(); } catch (e) {}
+    releaseRec(state.REC.stream, state.REC.ctx);
     state.REC.stream = state.REC.ctx = state.REC.analyser = state.REC.recorder = null;
+    state.REC.seg = null;
   }
   function recNote(msg, warn) {
     const el = $(".rec-note");
@@ -2358,14 +2415,22 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     STTUtil.downloadBlob(`realtime_${stamp}` + (fmt === "txt" ? ".txt" : ".srt"), text);
   }
   async function recAutosaveWrite() {
-    if (!state.REC.fileHandle) return;
+    if (!state.REC.fileHandle) return false;
     try {
       let fmt = "srt";
       try { fmt = (await API.getSettings()).format || "srt"; } catch (e) {}
       const text = fmt === "txt" ? buildTxt(state.REC.segs) : buildSrt(state.REC.segs);
       const w = await state.REC.fileHandle.createWritable();   // 截断重写（内容小，安全可靠）
       await w.write(text); await w.close();
-    } catch (e) { recNote(T("record.autosaveFail", "实时存档写入失败：") + (e.message || e), true); state.REC.fileHandle = null; }
+      return true;
+    } catch (e) {
+      // 存档已断（句柄作废）→ 开关也要拨回去。旧实现只清句柄：开关还打着勾，
+      // 使用者以为实时存档仍在继续。
+      recNote(T("record.autosaveFail", "实时存档写入失败：") + (e.message || e), true);
+      state.REC.fileHandle = null;
+      const cb = $("#rec-autosave"); if (cb) cb.checked = false;
+      return false;
+    }
   }
 
 // ══ boot()：原 IIFE 顶层的 listener 绑定 / API 事件订阅 / wire* / 初始调用 ══
@@ -2489,14 +2554,16 @@ export function boot() {
     } catch (e) {}
   });
   // 文档级快捷键：Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做；仅在已渲染结果时生效；
-  // 编辑器输入中（contenteditable）放行浏览器默认的文本撤销。
+  // 编辑器输入中（contenteditable）与文本框（识别提示、搜索替换、说话者改名）
+  // 放行浏览器默认的文本撤销。旧实现只放行 contenteditable：在提示框里按
+  // Ctrl+Z，撤销的是字幕编辑，输入框里的文字动不了。
   document.addEventListener("keydown", e => {
     if (!state.curSegs.length || !(e.ctrlKey || e.metaKey) || e.altKey) return;
     const k = (e.key || "").toLowerCase();
     const isUndo = k === "z" && !e.shiftKey;
     const isRedo = k === "y" || (k === "z" && e.shiftKey);
     if (!isUndo && !isRedo) return;
-    if (e.target && e.target.closest && e.target.closest("[contenteditable]")) return;
+    if (e.target && e.target.closest && e.target.closest("[contenteditable], input, textarea")) return;
     e.preventDefault();
     isUndo ? doUndo() : doRedo();
   });
@@ -2573,6 +2640,16 @@ export function boot() {
   });
   $("#set-mirror").addEventListener("change", e => API.setSettings({ mirror: e.target.value.trim() }));
   $("#set-ffmpeg").addEventListener("change", e => API.setSettings({ ffmpeg: e.target.value.trim() }));
+  // 证书开关：安全相关，写失败就把开关拨回后端的实际值——不留「看着开着、其实没生效」
+  $("#set-tls-insecure") && $("#set-tls-insecure").addEventListener("change", async e => {
+    const cb = e.target;
+    try {
+      const res = await API.setSettings({ tlsInsecure: cb.checked });
+      cb.checked = !!(res && res.tlsInsecure);
+    } catch (err) {
+      try { cb.checked = !!(await API.getSettings()).tlsInsecure; } catch (e2) { cb.checked = false; }
+    }
+  });
   // 时间轴对齐精度：写回 crisp_fa_quant（下次「下载并加载模型」生效）
   $("#set-fa-quant").addEventListener("change", e => API.setSettings({ faQuant: e.target.value }));
   // FFmpeg 路径：「浏览…」原生选择文件对话框（与模型下载位置同款交互）
@@ -2643,7 +2720,8 @@ export function boot() {
         suggestedName: `realtime.${ext}`,
         types: [{ description: T("save.fileDesc", "字幕档"), accept: { "text/plain": ["." + ext] } }],
       });
-      await recAutosaveWrite();           // 立即写一次（含既有片段）
+      await recAutosaveWrite();           // 立即写一次（含既有片段）；写失败则开关已回拨、只留失败提示
+      if (!state.REC.fileHandle) return;
       recNote(T("record.autosaveOn", "实时存档已启用：每段识别完成后会自动写入所选文件。"));
     } catch (err) {                         // 使用者取消选档 → 还原开关
       state.REC.fileHandle = null; e.target.checked = false;
@@ -2681,9 +2759,15 @@ export function boot() {
   });
   (async function init() {
     await API.ready;
-    await refreshStatus();
-    await loadLanguages();
-    await loadSettings();
+    // 三步各自兜底：任何一步抛错都不该把后面的步骤（尤其是最后的视图切换）
+    // 一起带走。旧实现里 loadSettings 一失败，init 整体 reject——页面停在初始
+    // 状态，没有任何提示（unhandled rejection 只进控制台）。
+    try { await refreshStatus(); }
+    catch (e) { console.error("[app] refreshStatus failed", e); }
+    try { await loadLanguages(); }
+    catch (e) { console.error("[app] loadLanguages failed", e); }
+    try { await loadSettings(); }
+    catch (e) { console.error("[app] loadSettings failed", e); }
     // 开始页决策：目前选择的模型已就绪 → 直接进「语音转文字」；否则停在「模型」页，
     // 让使用者先确认硬件＋选择模型（可改 Whisper 等），按「下载并加载」才下载。
     let ready = false;

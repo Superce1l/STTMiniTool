@@ -29,6 +29,27 @@ class TestSplitToLines(unittest.TestCase):
         self.assertEqual(_split_to_lines("<asr_text>内容</asr_text>"),
                          ["内容"])
 
+    def test_apostrophe_and_hyphen_stay_inside_word(self):
+        """回归：don't 被拆成「don' t」、state-of-the-art 被拆成「state- of- the- art」。"""
+        self.assertEqual(_split_to_lines("I don't know"), ["I don't know"])
+        self.assertEqual(_split_to_lines("state-of-the-art"), ["state-of-the-art"])
+        # 超长仍按 MAX_CHARS 切行，但词本身不被拆开
+        self.assertEqual(_split_to_lines("a state-of-the-art model"),
+                         ["a state-of-the-art", "model"])
+        self.assertEqual(_split_to_lines("GPT-4 is out"), ["GPT-4 is out"])
+        # 词尾／独立的连字符不算词内
+        self.assertEqual(_split_to_lines("well - known"), ["well - known"])
+
+    def test_decimal_and_thousands_are_not_boundaries(self):
+        """回归：3.14 在小数点处被切成两行，1,000 在千分位处被切。"""
+        self.assertEqual(_split_to_lines("Pi is 3.14 ok"), ["Pi is 3.14 ok"])
+        self.assertEqual(_split_to_lines("spent 1,000 yuan"), ["spent 1,000 yuan"])
+        # 真正的句末／句中标点照常切
+        self.assertEqual(_split_to_lines("He paid 3. Then he left."),
+                         ["He paid 3", "Then he left"])
+        self.assertEqual(_split_to_lines("In 2024, we won."),
+                         ["In 2024", "we won"])
+
 
 class TestAssignTs(unittest.TestCase):
     def test_proportional(self):

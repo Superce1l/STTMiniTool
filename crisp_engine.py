@@ -25,6 +25,7 @@ ASREngine[OpenVINO] 并列），用来加载 Whisper
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -280,6 +281,108 @@ _FA_INCOMPATIBLE = ("tea-asr", "tea_asr")
 def _fa_incompatible(model_path) -> bool:
     name = Path(model_path).name.lower()
     return any(k in name for k in _FA_INCOMPATIBLE)
+
+
+# ── 非 ASCII 路径防线 ────────────────────────────────────────────────
+# crispasr.exe 打开文件不走 Windows 的 UTF-16 API：命令行里任何含非 ASCII 字符的
+# 路径（音频、模型、输出目录、程序自身）到了它那边都对不上盘上的文件。能纯 ASCII
+# 表示的原样传；不能的换 8.3 短名（卷上开了才有）；短名也不行的，音频复制进纯
+# ASCII 的临时目录，模型等大文件无解、照原样传让它自己报错。
+_SAFE_SUFFIX_RE = re.compile(r"\.[0-9A-Za-z]{1,8}")
+
+
+def _is_ascii(s) -> bool:
+    try:
+        str(s).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _short_path(p) -> str | None:
+    """Windows 8.3 短名；取不到 → None。
+
+    只有当前 ANSI 代码页表示不了的字符才换成十六进制（en-US 系统上
+    C:\\Users\\张三 → C:\\Users\\5F20~1）；中文系统上中文目录的短名仍是中文，
+    所以返回值不保证是 ASCII——是否可用由 _ascii_path 判定。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        fn = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        fn.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        fn.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = fn(str(p), buf, len(buf))
+    except Exception:
+        return None
+    return buf.value if n and buf.value else None
+
+
+def _ascii_path(p) -> str | None:
+    """路径的纯 ASCII 写法：本身就是 → 原字符串；否则试 8.3 短名；都不行 → None。"""
+    s = str(p)
+    if _is_ascii(s):
+        return s
+    short = _short_path(p)
+    return short if short and _is_ascii(short) else None
+
+
+def _cli(p) -> str:
+    """命令行里的文件路径参数：尽量给纯 ASCII 写法，不行再给原样。"""
+    return _ascii_path(p) or str(p)
+
+
+_ASCII_TMP_CACHE: list = []          # []=未探测；[str] 可用；[None] 找不到
+
+
+def ascii_tmpdir() -> str | None:
+    """纯 ASCII 的可写目录，给 crispasr.exe 的输入副本与输出文件用；找不到 → None。
+
+    依次试系统临时目录与程序所在目录（各自含 8.3 短名形式）。用户名是中文时
+    %TEMP% 就含非 ASCII 字符——旧的防线把音频副本复制进 %TEMP%，等于没防；
+    输出文件更是从来没有防过。
+    """
+    if not _ASCII_TMP_CACHE:
+        found = None
+        for cand in (tempfile.gettempdir(), str(BASE_DIR)):
+            d = _ascii_path(cand)
+            if d is None:
+                continue
+            try:
+                with tempfile.TemporaryDirectory(prefix="stt_probe_", dir=d):
+                    pass
+                found = d
+                break
+            except OSError:
+                continue
+        _ASCII_TMP_CACHE.append(found)
+    return _ASCII_TMP_CACHE[0]
+
+
+@contextlib.contextmanager
+def _ascii_workspace(audio_path: Path):
+    """with → (传给 crispasr 的音频路径, 工作目录)。
+
+    工作目录在纯 ASCII 的临时目录里，放输出文件，必要时也放音频副本；退出时
+    整目录清掉（旧实现复制失败时会留下一个 mkdtemp 目录）。
+    """
+    with tempfile.TemporaryDirectory(prefix="stt_crisp_", dir=ascii_tmpdir()) as td:
+        work = Path(td)
+        src = _ascii_path(audio_path)
+        if src is None:
+            # 副本只认 ASCII 扩展名：非 ASCII 扩展名与无扩展名同样换成 .flac
+            suffix = (audio_path.suffix
+                      if _SAFE_SUFFIX_RE.fullmatch(audio_path.suffix) else ".flac")
+            try:
+                copy = work / f"audio_{uuid.uuid4().hex[:8]}{suffix}"
+                shutil.copyfile(audio_path, copy)
+                src = str(copy)
+            except OSError:
+                src = str(audio_path)     # 复制不了 → 照原样传，让子进程报「找不到」
+        yield src, work
 
 
 def _lid_model_path(crispasr_dir: Path | None = None) -> Path | None:
@@ -659,14 +762,16 @@ class CrispWhisperEngine:
         避免与其它实例/端口占用冲突）。-fa/-nf/-bo 1 是启动期解码默认值，
         与文件转录那条命令保持同一套速度/质量取舍。
         """
-        cmd = [str(self._exe), "-m", str(self._model_path)]
+        cmd = [_cli(self._exe), "-m", _cli(self._model_path)]
         if self._backend and self._backend != "whisper":
             cmd += ["--backend", self._backend]
             # qwen3 后端的 LID 模型：显式指到本地 whisper ggml，免联网下载
-            # （详见 _build_cmd 同一位置的说明）。
-            lid = _lid_model_path(self._exe.parent) if self._exe else None
+            # （详见 _build_cmd 同一位置的说明）。cohere_v2 的语言检测是模型
+            # 原生能力，不吃 --lid-model——与 _build_cmd 同口径排除。
+            lid = (_lid_model_path(self._exe.parent)
+                   if self._exe and self._backend != "cohere_v2" else None)
             if lid:
-                cmd += ["--lid-model", str(lid)]
+                cmd += ["--lid-model", _cli(lid)]
         if self._gpu_backend:
             cmd += ["--gpu-backend", self._gpu_backend, "-dev", str(self._device_id)]
         else:
@@ -746,10 +851,14 @@ class CrispWhisperEngine:
                                 diag=None if segs else "未识别到语音内容。")
 
     def _realtime_spawn_text(self, audio_path, language, context) -> str:
-        """一次性子进程的实时转录（常驻不可用时的后备，行为同旧实现）。"""
-        with tempfile.TemporaryDirectory() as td:
-            out_base = Path(td) / "seg_out"
-            cmd = self._build_cmd(Path(audio_path), out_base, language,
+        """一次性子进程的实时转录（常驻不可用时的后备，行为同旧实现）。
+
+        音频路径同样过非 ASCII 防线（常驻服务走 HTTP 上传字节，没有这个问题；
+        这条后备路径是把路径交给 crispasr.exe 的）。
+        """
+        with _ascii_workspace(Path(audio_path)) as (src, work):
+            out_base = work / "seg_out"
+            cmd = self._build_cmd(Path(src), out_base, language,
                                   word_level=False, context=context)
             with self._lock:
                 try:
@@ -796,8 +905,8 @@ class CrispWhisperEngine:
         ───────────────────────────────────────────────────────────────
         """
         cmd = [
-            str(self._exe),
-            "-m", str(self._model_path),
+            _cli(self._exe),
+            "-m", _cli(self._model_path),
         ]
         # 非 whisper 架构（Qwen3-ASR 等）需显式指定后端，crispasr 才用对解码路径。
         # whisper 平时**不传**：省略 --backend 时 crispasr 走 legacy whisper 主路径，
@@ -818,7 +927,7 @@ class CrispWhisperEngine:
                 # cohere_v2 语言检测是模型原生能力（probe），无需外部 LID 模型。
                 lid = _lid_model_path(self._exe.parent) if self._exe else None
                 if lid:
-                    cmd += ["--lid-model", str(lid)]
+                    cmd += ["--lid-model", _cli(lid)]
         # 加速版本：Vulkan／CUDA 走 --gpu-backend + 设备 id；CPU 版挂 -ng
         # （CPU 版核心没有 ggml-vulkan/cuda DLL，硬给 --gpu-backend 会启动失败）
         if self._gpu_backend:
@@ -829,7 +938,7 @@ class CrispWhisperEngine:
         # CPU 线程数：不给 -t 时 crispasr 只用 min(4, 核心数)，见 _default_threads
         cmd += ["-t", str(self._threads)]
         cmd += [
-            "-of", str(out_base),         # 输出文件名（不含副文件名）
+            "-of", _cli(out_base),       # 输出文件名（不含副文件名）
             "-np",                        # 不印多余消息
         ]
         lang_code = self._lang_code(language)
@@ -865,7 +974,7 @@ class CrispWhisperEngine:
         #   -falign     强制改用对齐器的字级时间轴（即使 whisper backend 自带）
         # 注意：此处 -fa 是 flash-attn、-falign 才是 force-aligner，两者并存不冲突。
         if word_level and self.use_aligner and self._aligner_path:
-            cmd += ["-am", str(self._aligner_path), "-falign"]
+            cmd += ["-am", _cli(self._aligner_path), "-falign"]
 
         # 速度/质量取舍（实测决策，2026-06-17）：
         #   -fa  flash attention（Vulkan 安全）；-nf 关闭温度 fallback
@@ -917,7 +1026,14 @@ class CrispWhisperEngine:
             # 负责在取消或停滞时杀掉子进程，让读取循环立刻收到 EOF。
             while True:
                 if cancel_event.wait(timeout=_PROC_STALL_TIMEOUT_SECS):
-                    return                      # 置位 = 用户取消 → 杀进程
+                    # 置位 = 用户取消 → 立刻杀进程。旧实现这里直接 return（注释
+                    # 写着「杀进程」却没有杀）：子进程不出新行的整段时间里（长音频
+                    # 解码、Vulkan 初始化），点了取消要干等到下一行输出才生效。
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
                 # 超时未取消：若读取循环长时间无新输出 → 判挂死
                 if _time.monotonic() - last_line_t.v > _PROC_STALL_TIMEOUT_SECS:
                     stall_flag[0] = True
@@ -972,6 +1088,9 @@ class CrispWhisperEngine:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            # 管道显式关闭：抛异常（含「已取消」）时栈帧被 traceback 引用，proc 不随
+            # 作用域结束而回收，读端句柄会一直占到下次垃圾回收。
+            proc.stdout.close()
             if watcher is not None:
                 # 收尾：确保 watcher 不挂在未置位的 event 上（正常结束时）
                 cancel_event.set()
@@ -1021,40 +1140,22 @@ class CrispWhisperEngine:
         if progress_cb:
             progress_cb(0, 1, "CrispASR 转录中…")
 
-        # 非 ASCII 路径防线：crispasr.exe（0.8.35 实测）对含非 ASCII 字符的
-        # 音频路径（含目录）报「input file not found」——其内部文件打开不走
-        # Windows UTF-16 API。完整路径无法纯 ASCII 编码时，复制进一个保证
-        # ASCII 的临时目录（子进程输出用的同一个 TemporaryDirectory）再传。
+        # 非 ASCII 路径防线：crispasr.exe 对含非 ASCII 字符的路径（含目录）报
+        # 「input file not found」——其内部文件打开不走 Windows UTF-16 API。
+        # 音频与输出都放进 _ascii_workspace（短名优先、复制兜底，见其说明）。
         # diar_audio：说话者分离仍用原路径（soundfile 支持 Unicode；临时副本
         # 在转录结束即删，diarization 若再用它会静默失败）。
-        import uuid as _uuid
-        ascii_dir = None
         diar_audio = audio_path
-        try:
-            str(audio_path.resolve(True)).encode("ascii")
-        except (UnicodeEncodeError, OSError):
-            try:
-                ascii_dir = tempfile.mkdtemp(prefix="stt_ascii_")
-                ascii_copy = Path(ascii_dir) / f"audio_{_uuid.uuid4().hex[:8]}{audio_path.suffix or '.flac'}"
-                shutil.copyfile(audio_path, ascii_copy)
-                audio_path = ascii_copy
-            except Exception:
-                ascii_dir = None   # 复制失败 → 仍按原路径尝试
-
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                out_base = Path(td) / "crisp_out"
-                cmd = self._build_cmd(audio_path, out_base, language,
-                                      word_level=True, context=context)
-                with self._lock:
-                    self._run_streaming(cmd, progress_cb)
-                srt_tmp = out_base.with_suffix(".srt")
-                if not srt_tmp.exists():
-                    return TranscribeResult()
-                raw = srt_tmp.read_text(encoding="utf-8", errors="replace")
-        finally:
-            if ascii_dir is not None:
-                shutil.rmtree(ascii_dir, ignore_errors=True)
+        with _ascii_workspace(audio_path) as (src, work):
+            out_base = work / "crisp_out"
+            cmd = self._build_cmd(Path(src), out_base, language,
+                                  word_level=True, context=context)
+            with self._lock:
+                self._run_streaming(cmd, progress_cb)
+            srt_tmp = out_base.with_suffix(".srt")
+            if not srt_tmp.exists():
+                return TranscribeResult()
+            raw = srt_tmp.read_text(encoding="utf-8", errors="replace")
 
         # ── 依后端选对「断句契约」（使用者要求：Qwen 要走 Qwen 逻辑，非 Whisper）──
         #   标点（各后端统一，与 OpenVINO 路径 _split_to_lines 相同、中英文一致）：

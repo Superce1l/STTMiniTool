@@ -7,16 +7,19 @@
 #   UnicodeDecodeError: 'utf-8' codec can't decode byte 0xa6 in position 0
 # when reading UTF-8 files (e.g. opencc config files).
 #
-# Fix: Set PYTHONUTF8=1 which is equivalent to `python -X utf8`, making
-# all text-mode file I/O default to UTF-8 regardless of system locale.
-#
-# Note: PYTHONUTF8 must be set before Python interpreter initialization
-# to affect the C-level getpreferredencoding() result. PyInstaller runtime
-# hooks run early enough for this to take effect.
+# UTF-8 mode itself is switched on by the BOOTLOADER, not here:
+#   build_webview.bat passes --python-option "X utf8" (equivalent to
+#   `python -X utf8`).
+# Why not here: PYTHONUTF8 is read once, before the interpreter initializes.
+# A runtime hook already runs inside a fully initialized interpreter, so the
+# line below cannot change this process (open() keeps the system code page).
+# It used to be the only "fix", which means releases never actually ran in
+# UTF-8 mode while a dev box with PYTHONUTF8=1 in its environment did.
+# The line is kept only so that Python child processes inherit the setting.
 import os
 import sys
 
-os.environ["PYTHONUTF8"] = "1"
+os.environ.setdefault("PYTHONUTF8", "1")
 
 # ── SSL CA 凭证修复（PyInstaller EXE 特有）─────────────────────────────
 # 问题：冻结 EXE 中 Python ssl 模块找不到 CA bundle，导致 HTTPS 下载时

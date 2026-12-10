@@ -237,15 +237,23 @@ class SingleInstance:
         """原子写 state 文件（只有持锁者调用；失败静默——守卫不挡启动）。"""
         info.setdefault("pid", os.getpid())
         info.setdefault("startedAt", time.time())
+        tmp = None
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_name(
                 f"{self.state_path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2),
                            encoding="utf-8")
-            os.replace(tmp, self.state_path)
+            # atomic_replace 自带重试：Windows 上目标被别的进程短暂打开（第二个实例
+            # 正在 read_state、杀毒软件扫描）时裸 os.replace 会 PermissionError，
+            # state 就此写不进去——对方只能看到「已在运行」却拿不到 URL。
+            atomic_replace(str(tmp), str(self.state_path))
         except OSError:
-            pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def read_state(self) -> dict:
         try:

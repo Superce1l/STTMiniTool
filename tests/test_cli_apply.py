@@ -6,13 +6,22 @@
   • 按 1-based 序号 i 对齐，校正稿缺段时该段保留基准原文；
   • base 为空时原样返回校正稿。
 """
+import contextlib
+import io
+import json
+import shutil
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
+import cli_mode
 from cli_mode import apply_merge_segments
 
 
@@ -63,6 +72,84 @@ class TestApplyMerge(unittest.TestCase):
         edited = [_seg(1, 0, 0, "改", speaker=9)]   # 校正稿的 speaker 不采信
         out = apply_merge_segments(edited, base)
         self.assertEqual(out[0]["speaker"], 2)
+
+
+class TestCliEntry(unittest.TestCase):
+    """main() 的小契约：--version、apply 的自覆盖保护、临时设置目录的清理登记。
+    都不加载模型、不碰 GUI 的设置文件。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="stt_cli_"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli_mode.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_version(self):
+        from version import __version__
+        rc, out, _err = self._run(["--version"])
+        self.assertEqual((rc, out.strip()), (0, f"STTMiniTool {__version__}"))
+        rc, out, _err = self._run(["--version", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"ok": True, "version": __version__})
+
+    def test_version_print_is_safe_without_stdout(self):
+        """冻结成无控制台的 EXE 且没有重定向时 sys.stdout 是 None。"""
+        with mock.patch.object(cli_mode.sys, "stdout", None):
+            self.assertEqual(cli_mode.main(["--version"]), 0)
+            self.assertEqual(cli_mode.main(["--version", "--json"]), 0)
+
+    def _json(self, name, text="校正"):
+        p = self.dir / name
+        p.write_text(json.dumps([_seg(1, 0.0, 1.0, text)], ensure_ascii=False),
+                     encoding="utf-8")
+        return p
+
+    def test_apply_refuses_to_overwrite_its_input(self):
+        src = self._json("edited.json")
+        before = src.read_bytes()
+        rc, _out, err = self._run(["apply", str(src), "-o", str(src), "-f", "txt"])
+        self.assertEqual(rc, 2)
+        self.assertIn("同一个文件", err)
+        self.assertEqual(src.read_bytes(), before)      # 原稿没被字幕文本盖掉
+
+    def test_apply_refuses_to_overwrite_base_file(self):
+        src, base = self._json("edited.json"), self._json("base.json", "原始")
+        before = base.read_bytes()
+        rc, _out, _err = self._run(["apply", str(src), "--base", str(base),
+                                    "-o", str(base)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(base.read_bytes(), before)
+
+    def test_apply_writes_elsewhere(self):
+        src = self._json("edited.json")
+        dest = self.dir / "out.srt"
+        rc, out, _err = self._run(["apply", str(src), "-o", str(dest), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(dest.exists())
+        self.assertEqual(json.loads(out)["count"], 1)
+
+    def test_scratch_settings_dir_is_cleaned_at_exit(self):
+        """回归：每次 CLI 运行在 %TEMP% 留一个 sttminitool-cli-* 目录。"""
+        real = self._json("settings.json", "x")        # 只借个已存在的路径当「真实设置」
+        core = types.SimpleNamespace(SETTINGS_FILE=real)
+        registered = []
+        with mock.patch.object(cli_mode, "_ORIG_SETTINGS", None), \
+             mock.patch.object(cli_mode.atexit, "register",
+                               side_effect=lambda fn, *a, **k: registered.append((fn, a))):
+            tmp = cli_mode._use_scratch_settings(core)
+        self.addCleanup(shutil.rmtree, tmp.parent, ignore_errors=True)
+        self.assertEqual(Path(core.SETTINGS_FILE), tmp)
+        self.assertEqual(len(registered), 1)
+        fn, args = registered[0]
+        self.assertIs(fn, shutil.rmtree)
+        self.assertEqual(Path(args[0]), tmp.parent)
+        fn(*args)                                     # atexit 到期会做的同一件事
+        self.assertFalse(tmp.parent.exists())
+        self.assertTrue(real.exists())                # 真实设置文件没被动
 
 
 if __name__ == "__main__":

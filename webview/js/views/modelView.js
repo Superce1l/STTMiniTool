@@ -21,6 +21,7 @@ const API = window.QwenAPI;   // 经典脚本 bridge.js 的全局（不得 impor
 
 let _modelOpt = null;     // 最近一次 getModelOptions 结果
 let _curCore = null;      // 目前选中的核心标签
+let _applied = { core: null, model: null };   // 最近一次套用成功的（核心, 模型）
 
 // ── 系统自检：每核心 × 每能力，显示 Green/Yellow/Red ──────────────
 export async function renderHealth() {
@@ -86,13 +87,23 @@ export async function renderModel() {
   try {
     _modelOpt = await API.getModelOptions();
     _curCore = _modelOpt.current.core;
+    _applied = { core: _curCore, model: _modelOpt.current.model };
     renderCoreCards();
     populateModels(_curCore, _modelOpt.current.model);
     modelMsg("", null);
   } catch (e) {}
-  // 检测设备 + 诊断
-  const d = await API.listDevices();
-  const host = $("#dev-list"); host.innerHTML = "";
+  // 检测设备 + 诊断。设备检测（WMI / nvidia-smi）可能失败也可能很慢：失败时
+  // 给一行说明，而不是让整段后续渲染（加速版本、按钮文案）一起落空。
+  const host = $("#dev-list");
+  let d, devErr = null;
+  try { d = await API.listDevices(); }
+  catch (e) { d = { devices: [] }; devErr = e; }
+  host.innerHTML = "";                      // 清掉 index.html 里的「检查中…」占位
+  if (devErr) {
+    const el = document.createElement("div"); el.className = "dev";
+    el.innerHTML = `<span class="nm">${STTUtil.escapeHtml(T("model.devicesFail", "设备检测失败：") + (devErr.message || devErr))}</span>`;
+    host.appendChild(el);
+  }
   d.devices.forEach(dev => {
     const cpu = dev.kind === "cpu";
     const el = document.createElement("div"); el.className = "dev";
@@ -216,6 +227,7 @@ if (_accelHost) _accelHost.addEventListener("click", async e => {
 // 点核心卡 → 切核心、模型回该核心首项并套用；加速版本区块随引擎刷新
 $("#core-cards").addEventListener("click", async e => {
   const card = e.target.closest(".radio-card"); if (!card) return;
+  if (_switchBlocked()) return _undoSelection();     // _curCore 还没动，直接拨回
   _curCore = card.dataset.core;
   $$(".radio-card", $("#core-cards")).forEach(c => c.classList.toggle("sel", c === card));
   const core = coreObj(_curCore);
@@ -226,15 +238,27 @@ $("#core-cards").addEventListener("click", async e => {
 });
 // 换模型 → 套用
 $("#model-select").addEventListener("change", async e => {
+  if (_switchBlocked()) return _undoSelection();
   updateArch();
   await applyModel(_curCore, e.target.value);
 });
 // 转录/加载忙碌 → 引擎卡与模型下拉禁操作（热切换的并发保护）
-function _switchBlocked() { return state.switchBusy; }
+// 录音进行中同样禁止：常驻识别服务正被录音占用，换模型会把它拆掉。
+function _switchBlocked() { return state.switchBusy || state.REC.on; }
+// 被拦下的选择变更要把界面拨回去。旧实现只 return（注释写着「下拉会回弹到
+// 当前值」，其实没有任何代码回弹）：转录中点一下核心卡，卡片高亮和下拉都停在
+// 一个并没有套用成功的选项上——界面上「选了 B」，实际跑的还是 A，按钮却提示
+// 「前往语音转文字」。
+function _undoSelection() {
+  renderCoreCards();
+  populateModels(_curCore, _applied.model);
+  modelMsg(T("model.busy", "转录进行中，无法切换"), "warn");
+}
 async function applyModel(core, model) {
-  if (_switchBlocked()) return;   // 转录中忽略选择变更（下拉会回弹到当前值）
+  if (_switchBlocked()) return _undoSelection();
   try {
     const res = await API.setModel(core, model);
+    _applied = { core, model };
     if (res && res.message) modelMsg(res.message, "info");
     else modelMsg("", null);
     updateLoadBtn(res);
@@ -249,7 +273,7 @@ export async function updateLoadBtn(res, accelNeeds) {
   try { st = await API.getStatus(); } catch (e) {}
   if (accelNeeds == null) {
     // 未传加速器状态时自行补齐（ applyModel 成功后加速器已就绪，可传 false 跳过）
-    try { const a = await API.get_accel(); accelNeeds = !!(a && a.needsDownload); } catch (e) {}
+    try { const a = await API.getAccel(); accelNeeds = !!(a && a.needsDownload); } catch (e) {}
   }
   btn.classList.remove("btn-ghost");
   if (state.modelLoading || st.loading) {

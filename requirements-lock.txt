@@ -17,6 +17,7 @@ onnxruntime==1.30.0
 numpy==2.5.3
 soundfile==0.14.0
 scipy==1.18.1              # 说话者分离聚类（linkage/fcluster）＋重采样后备
+kaldi-native-fbank==1.22.3  # 说话者分离的 fbank 前处理（diarize.py）；不是任何包的传递依赖，须显式锁定
 
 # ── 模型下载 / 网络 ───────────────────────────────────────────────────
 requests==2.34.2           # check_update 使用（下载主链路为零依赖 urllib）
@@ -26,6 +27,8 @@ charset-normalizer==3.5.1
 idna==3.20
 
 # ── 传递依赖（保证组合可复现）────────────────────────────────────────
+proxy-tools==0.1.0         # pywebview 的依赖（pip 包名 proxy-tools，导入名 proxy_tools）
+bottle==0.13.4             # 同上
 packaging==26.3
 protobuf==7.36.2
 flatbuffers==25.12.19

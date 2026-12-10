@@ -3,12 +3,13 @@
 把 webview/ 静态前端与 /api/* 业务端点以同一个 stdlib HTTP 服务器提供，
 并以 SSE（/api/events）把进度/状态主动推给前端。设计取向与 Eel /
 flaskwebgui 相同（本机 server + 浏览器渲染），但零第三方相依，方便
-PyInstaller 打包（与既有 api_server.py 一致的做法）。
+PyInstaller 打包。
 
 安全：只绑 127.0.0.1（loopback），外部连不到、且不触发防火墙提示，
-故桌面用途免密钥。
+故桌面用途免密钥。/api/* 与 /health 另校验 Host / Origin（防 DNS rebinding
+与跨站 POST，见 _check_host）；静态文件不做 Host 校验（无副作用、无敏感内容）。
 
-路由：
+路由（节选，完整列表见 _Handler.do_GET / do_POST）：
   GET  /                      → webview/index.html
   GET  /css/* /js/* …         → webview/ 静态档
   GET  /health                → {"status","model_ready"}
@@ -16,7 +17,8 @@ PyInstaller 打包（与既有 api_server.py 一致的做法）。
   GET  /api/settings          → 设置；POST 改设置（json patch）
   GET  /api/devices           → 设备 + 诊断
   POST /api/backend           → {index} 切换推理核心
-  POST /api/transcribe        → multipart 上传转录，回 {segments,srtPath}
+  POST /api/transcribe        → multipart 上传并同步转录（录音分段）
+  POST /api/enqueue           → multipart 上传并入队（文件转录，立即返回 job_id）
   GET  /api/events            → SSE：data: {"event","payload"} 进度/状态推送
 """
 from __future__ import annotations
@@ -28,6 +30,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -60,14 +63,62 @@ _MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 # 转录上传（multipart）是真实视频文件 → 上限放宽到 10 GB；超过即 413，
 # 不再无上限接受 Content-Length（此前的流式落盘只防内存膨胀，不防灌盘）。
 _MAX_UPLOAD_BYTES = 10 * 1024 ** 3
+# multipart 的单个部件头 / 普通字段的内存上限。文件部件是流式落盘的，但部件头
+# 与字段值此前只有「整个请求体 10GB」这一道上限：一个不带 CRLFCRLF 的「部件头」
+# 能把等量内存吃进来（实测 200MB 请求体 → 约 400MB 内存峰值）。
+_MAX_PART_HEADER_BYTES = 64 * 1024
+_MAX_FIELD_BYTES = 1024 * 1024
+# 每个 SSE 订阅者的待发队列上限：订阅者停止读取（窗口被挂起、写阻塞）时，
+# 无界队列会随进度事件无限增长。
+_SSE_QUEUE_MAX = 256
 
 
 class _BadBody(Exception):
-    """请求体不合法（JSON 解析失败 / 超上限）→ HTTP 400。
+    """请求体不合法（JSON 解析失败 / 超上限 / 上传被截断）→ HTTP 400。
 
     旧实现把解析失败静默回 {}，POST /api/settings 传坏 JSON 会被当成
     空 patch「成功」——客户端永远不知道自己发错了什么。
     """
+
+
+def _split_disposition(value: str) -> list[str]:
+    """按分号拆 Content-Disposition，引号内的分号不算分隔符。"""
+    parts, buf, quoted, esc = [], [], False, False
+    for ch in value:
+        if esc:
+            buf.append(ch)
+            esc = False
+        elif quoted and ch == "\\":
+            esc = True
+        elif ch == '"':
+            quoted = not quoted
+            buf.append(ch)
+        elif ch == ";" and not quoted:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _disp_param(token: str, key: str) -> str | None:
+    """取 Content-Disposition 里 key= 的值。
+
+    规范形式 filename="lec; part 1.mp4"：取引号内的原文（分号、空格都是文件名的
+    一部分）。旧实现按分号硬切，这种文件名会被截成 "lec"。引号没配对好的畸形值
+    （例如 filename="a?".wav"）退回旧行为——只剥首尾引号，不丢后面的内容。
+    """
+    k, sep, raw = token.partition("=")
+    if not sep or k.strip().lower() != key:
+        return None
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == '"' == raw[-1]:
+        inner = raw[1:-1]
+        # 引号内不能再有没转义的引号，否则是畸形值（见上），退回旧行为
+        if '"' not in inner.replace('\\"', ""):
+            return inner.replace('\\"', '"')
+    return raw.strip('"')
 
 
 def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
@@ -80,7 +131,9 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
     任何时刻内存里只有 ≤ chunk_size + 一个边界长度的数据。
 
     返回 (fields: dict[str,str], files: dict[str,(filename, Path)])。
-    解析失败（无边界等）返回已解析到的部分，由调用端校验 file 部件。
+    请求体在关闭边界之前结束（连接中途断开 / 根本没有关闭边界）→ 抛 _BadBody：
+    此时落盘的文件是残缺的。不含边界的垃圾请求体仍返回已解析到的部分（空），
+    由调用端校验 file 部件。
     """
     fields: dict[str, str] = {}
     files: dict[str, tuple] = {}
@@ -97,6 +150,14 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
         remaining -= len(data)
         return data
 
+    def _finish(closed: bool):
+        # 提前收尾。旧实现把 EOF 当正常结束返回：浏览器上传中途断开（网络抖动 /
+        # 标签页被挂起）时，写了前半段的文件被当成完整上传收下并送去转录，
+        # 用户拿到一版「只到一半」的字幕，且毫无提示。
+        if not closed and (remaining > 0 or files):
+            raise _BadBody("上传未完成：连接在请求体传完之前断开")
+        return fields, files
+
     buf = b""
     # ── 对齐到第一个边界（preamble 一般为空，但要容忍）────────────────
     keep = len(marker) - 1
@@ -109,7 +170,7 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
             buf = buf[-keep:]
         chunk = _read(chunk_size)
         if not chunk:
-            return fields, files           # 无边界：空表单
+            return _finish(False)          # 无边界：空表单
         buf += chunk
 
     # ── 逐部件 ────────────────────────────────────────────────────
@@ -117,17 +178,20 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
         while len(buf) < 2:
             chunk = _read(chunk_size)
             if not chunk:
-                return fields, files
+                return _finish(False)
             buf += chunk
         if buf[:2] == b"--":
-            return fields, files           # 关闭边界 → 结束
+            return _finish(True)           # 关闭边界 → 正常结束
         buf = buf[2:]                      # 吃掉部件前的 \r\n
 
-        # 头部（部件头很小，等凑齐 \r\n\r\n 再解析）
+        # 头部（部件头很小，等凑齐 \r\n\r\n 再解析）。设上限：没有 CRLFCRLF 的
+        # 请求体会一直往 buf 里堆，直到整个请求体进内存。
         while b"\r\n\r\n" not in buf:
+            if len(buf) > _MAX_PART_HEADER_BYTES:
+                raise _BadBody("multipart 部件头过大")
             chunk = _read(chunk_size)
             if not chunk:
-                return fields, files
+                return _finish(False)
             buf += chunk
         header_blob, _, buf = buf.partition(b"\r\n\r\n")
         name = filename = None
@@ -135,12 +199,13 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
             key, _, val = line.partition(":")
             key, val = key.strip().lower(), val.strip()
             if key == "content-disposition":
-                for tok in val.split(";"):
-                    tok = tok.strip()
-                    if tok.startswith("name="):
-                        name = tok[5:].strip('"')
-                    elif tok.startswith("filename="):
-                        filename = tok[9:].strip('"')
+                for tok in _split_disposition(val):
+                    v = _disp_param(tok, "name")
+                    if v is not None:
+                        name = v
+                    v = _disp_param(tok, "filename")
+                    if v is not None:
+                        filename = v
         if name is None:
             name = ""
 
@@ -161,6 +226,8 @@ def _parse_multipart_stream(rfile, boundary: bytes, out_dir: Path,
             if sink is not None:
                 sink.write(piece)
             elif acc is not None:
+                if len(acc) + len(piece) > _MAX_FIELD_BYTES:
+                    raise _BadBody(f"表单字段过大：{name!r}")
                 acc.extend(piece)
 
         keep = len(delim) - 1
@@ -237,7 +304,7 @@ _CONTENT_TYPES = {
 
 
 class _EventHub:
-    """SSE 广播：每个连接一个 Queue，publish() 推给全部订阅者。"""
+    """SSE 广播：每个连接一个有界 Queue，publish() 推给全部订阅者。"""
 
     def __init__(self):
         self._subs: set[queue.Queue] = set()
@@ -245,7 +312,9 @@ class _EventHub:
         self._dropped = 0        # 队列满被丢弃的事件计数（节流告警用）
 
     def subscribe(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue()
+        # 有界：订阅者停止读取（窗口最小化后被节流、写阻塞）时，无界队列会随
+        # 进度事件无限增长——每条事件都带着完整 payload 常驻内存。
+        q: queue.Queue = queue.Queue(maxsize=_SSE_QUEUE_MAX)
         with self._lock:
             self._subs.add(q)
         return q
@@ -267,16 +336,35 @@ class _EventHub:
         for q in subs:
             try:
                 q.put_nowait(msg)
-            except Exception:
-                dropped += 1     # 队列满：该订阅者收不到这条事件
+                continue
+            except queue.Full:
+                pass
+            except Exception:            # 队列已被 GC / 关闭：当作该订阅者收不到
+                dropped += 1
+                continue
+            # 队列满：丢最旧的一条腾位置，新事件照发。旧实现的 maxsize=0 让
+            # 这段丢弃逻辑永远不会触发；而若在满时丢「新的」，被丢的偏偏是
+            # 订阅者恢复读取前最后到达的状态事件（任务完成/失败）——前端就停在
+            # 过期状态。丢旧的只影响进度观感，快照类事件随后仍会补上。
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                pass
+            dropped += 1
         if dropped:
-            self._dropped += dropped
+            with self._lock:
+                self._dropped += dropped
+                total = self._dropped
             # 不逐条刷日志（进度事件每秒多条）；首次丢弃与每累计 200 条留痕一次。
-            prev = self._dropped - dropped
-            if self._dropped == dropped or prev // 200 != self._dropped // 200:
+            prev = total - dropped
+            if prev == 0 or prev // 200 != total // 200:
                 from applog import log_warn
-                log_warn(f"SSE 订阅者队列已满丢弃事件（本次 {dropped} 条，"
-                         f"累计 {self._dropped} 条，订阅者 {len(subs)} 个，"
+                log_warn(f"SSE 订阅者队列已满，丢弃了最旧的事件（本次 {dropped} 条，"
+                         f"累计 {total} 条，订阅者 {len(subs)} 个，"
                          f"事件 {event}）——前端可能错过进度，重连后自动补状态。")
 
 
@@ -309,22 +397,89 @@ class WebViewServer:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                force_close = getattr(self, "_force_close", False)
+                if force_close:
+                    self.send_header("Connection", "close")   # 同时置 close_connection
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass             # 客户端已断开：没有可回应的对象
+                finally:
+                    if force_close:
+                        self._lingering_close()
 
-            def _err(self, code, msg):
+            def _lingering_close(self, drain_secs: float = 3.0):
+                """响应发完后的收尾：先关写端（把响应送出去），再把客户端还在往里
+                灌的请求体读掉，最后才 close。
+
+                带未读数据直接 close，Windows 上发的是 RST 而不是 FIN：客户端可能
+                连已经写出的错误响应都没读到，只看到「连接被中止」（WinError 10053）
+                ——超限上传拿到的就是网络错误而不是「文件过大」提示。
+                """
+                conn = self.connection
+                deadline = time.monotonic() + drain_secs
+                drained = 0
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                    conn.settimeout(drain_secs)
+                    while time.monotonic() < deadline and drained < (64 << 20):
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            return               # 对端关了：接收缓冲已空，close 发 FIN
+                        drained += len(chunk)
+                except OSError:
+                    pass
+
+            def _err(self, code, msg, *, close=False):
+                # 请求体没读完就回错误时必须关连接：keep-alive 下残留的 body 会被
+                # 当成下一个请求解析成垃圾 → 400 → RST，客户端可能连这条错误
+                # 响应都没读到就报「网络错误」。403（Host/Origin 校验，body 未读）
+                # 与 413（超限拒收）固定关；其余由调用端按需传 close=True。
+                if close or code in (403, 413):
+                    self._force_close = True
                 self._json({"error": {"message": msg}}, code)
 
+            def _reject_upload(self, code, msg, n=None):
+                """上传端点的早退（类型不对 / 超限）：请求体还没读。
+
+                小请求体读完丢掉再回错误，客户端能正常收到错误 JSON；大的不替
+                客户端白读，直接关连接。n=None 时自行取 Content-Length。
+                """
+                if n is None:
+                    try:
+                        n = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        n = -1
+                if 0 < n <= _MAX_JSON_BODY_BYTES:
+                    try:
+                        self.rfile.read(n)
+                    except OSError:
+                        pass
+                else:
+                    self._force_close = True
+                return self._err(code, msg)
+
             def _read_json_body(self) -> dict:
-                n = int(self.headers.get("Content-Length", 0))
-                if not n:
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    raise _BadBody("bad Content-Length") from None
+                if n < 0:                 # 负数：rfile.read(-1) 会读到 EOF → 卡死
+                    raise _BadBody("bad Content-Length")
+                if n == 0:
                     return {}
                 if n > _MAX_JSON_BODY_BYTES:
                     raise _BadBody("json body too large")
                 try:
-                    return json.loads(self.rfile.read(n).decode("utf-8"))
+                    obj = json.loads(self.rfile.read(n).decode("utf-8"))
                 except Exception as e:
                     raise _BadBody(f"bad json: {type(e).__name__}") from None
+                # 顶层不是对象 → 下面的 .get() 抛 AttributeError → 500；
+                # 坏请求该是 400
+                if not isinstance(obj, dict):
+                    raise _BadBody("json body must be an object")
+                return obj
 
             # ── DNS rebinding / CSRF 防护 ─────────────────────
             #   恶意网站可能用 DNS rebinding 把网域指向 127.0.0.1，或跨站
@@ -343,6 +498,17 @@ class WebViewServer:
 
             # ── GET ───────────────────────────────────────────
             def do_GET(self):
+                # 与 do_POST 一致兜底：此前任何异常（读文件失败、后端抛错）都直接
+                # 逃逸出 handler——前端只看到连接被断，拿不到结构化错误。
+                try:
+                    return self._do_GET()
+                except Exception as e:
+                    try:
+                        return self._err(500, str(e))
+                    except OSError:
+                        return             # 客户端已断开，错误响应也发不出去
+
+            def _do_GET(self):
                 path = urlparse(self.path).path
                 if (path.startswith("/api/") or path == "/health") and not self._check_host():
                     return
@@ -462,11 +628,16 @@ class WebViewServer:
                         body = self._read_json_body()
                         return self._json(server.backend.delete_history(
                             body.get("name", "")))
-                    return self._err(404, "unknown api")
+                    return self._err(404, "unknown api", close=True)   # body 未读
                 except _BadBody as e:
-                    return self._err(400, f"bad request：{e}")
+                    return self._err(400, f"bad request：{e}", close=True)
                 except Exception as e:
-                    return self._err(500, str(e))
+                    # 一律关连接：异常可能发生在请求体读到一半的时候，剩下的字节
+                    # 留在连接上会被当成下一个请求
+                    try:
+                        return self._err(500, str(e), close=True)
+                    except OSError:
+                        return             # 客户端已断开（多半是它发起的任务刚被取消）
 
             # ── 用户已确认关闭：回个 OK 让前端不等响应失败也无所谓，
             #    随后停止 server、硬退出进程（app_webview.main 的 finally 兜底）。
@@ -479,7 +650,8 @@ class WebViewServer:
                     except Exception:
                         pass
                     try:
-                        # 关窗=退出并清空：取消队列、删暂存与结果缓存
+                        # 停下队列与引擎；磁盘上的暂存/归档保留，下次启动恢复
+                        # （语义见 WebBackend.close_queue）
                         server.backend.close_queue()
                     except Exception:
                         pass
@@ -521,16 +693,31 @@ class WebViewServer:
                          or "application/octet-stream")
                 start, end, status = 0, size - 1, 200
                 rng = self.headers.get("Range", "")
-                if rng.startswith("bytes="):
+                if rng.startswith("bytes=") and size > 0:     # 空文件无合法区间
                     try:
                         a, _, b = rng[6:].partition("-")
-                        start = int(a) if a else 0
-                        end = int(b) if b else size - 1
-                        start = max(0, min(start, size - 1))
+                        if a:
+                            start = int(a)
+                            end = int(b) if b else size - 1
+                        elif b:
+                            # 后缀形式 bytes=-N = 最后 N 字节。旧解析当成
+                            # 「开头 N+1 字节」，拖到接近末尾时回的是开头一段。
+                            start, end = max(0, size - int(b)), size - 1
+                        else:
+                            raise ValueError("empty range")
+                        if start < 0 or start >= size:
+                            # 区间落在文件之外 → 416（RFC 9110 §14.2）。旧做法
+                            # 钳到最后一字节并回 206，客户端会把 1 字节当成
+                            # 整个请求区间，解码出一段噪音。
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                         end = max(start, min(end, size - 1))
                         status = 206
                     except ValueError:
-                        start, end, status = 0, size - 1, 200
+                        start, end, status = 0, size - 1, 200   # 语法不对 → 忽略 Range
                 length = end - start + 1
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
@@ -549,8 +736,8 @@ class WebViewServer:
                             break
                         try:
                             self.wfile.write(chunk)
-                        except (BrokenPipeError, ConnectionResetError):
-                            return
+                        except OSError:
+                            return         # 客户端中途断开（含 Windows 的 10053）
                         remain -= len(chunk)
 
             # ── SSE 进度/状态流式 ─────────────────────────────
@@ -583,7 +770,8 @@ class WebViewServer:
                 finally:
                     server.hub.unsubscribe(q)
                     # 页面断开（刷新/关标签）→ 暂停队列：运行中的转 paused、
-                    # 排队的保留（「刷新/断连=暂停、关窗=清空」的拍板语义）。
+                    # 排队的保留（「刷新/断连=暂停」的拍板语义；关窗走 /api/shutdown，
+                    # 磁盘上的暂存与归档同样保留，下次启动恢复）。
                     # 只有「最后一个页面连接」断开才算页面走了——否则多开一个
                     # 标签页/调试端口连一下再关，就会把正在跑的任务误暂停。
                     if server.hub.count() == 0:
@@ -596,17 +784,17 @@ class WebViewServer:
             def _enqueue(self):
                 ctype = self.headers.get("Content-Type", "")
                 if "multipart/form-data" not in ctype or "boundary=" not in ctype:
-                    return self._err(400, "需以 multipart/form-data 上传 file")
+                    return self._reject_upload(400, "需以 multipart/form-data 上传 file")
                 boundary = ctype.split("boundary=", 1)[1].strip().strip('"').encode()
                 try:
                     n = int(self.headers.get("Content-Length", 0))
                 except ValueError:
-                    return self._err(400, "缺少 Content-Length")
+                    return self._reject_upload(400, "缺少 Content-Length")
                 if n <= 0:
-                    return self._err(400, "请求体为空")
+                    return self._reject_upload(400, "请求体为空")
                 if n > _MAX_UPLOAD_BYTES:
-                    return self._err(413, f"文件过大：上限 "
-                                          f"{_MAX_UPLOAD_BYTES // (1024 ** 3)} GB")
+                    return self._reject_upload(
+                        413, f"文件过大：上限 {_MAX_UPLOAD_BYTES // (1024 ** 3)} GB", n)
 
                 tmp_dir = Path(tempfile.mkdtemp(prefix="asr_enq_"))
                 try:
@@ -636,17 +824,17 @@ class WebViewServer:
             def _transcribe(self):
                 ctype = self.headers.get("Content-Type", "")
                 if "multipart/form-data" not in ctype or "boundary=" not in ctype:
-                    return self._err(400, "需以 multipart/form-data 上传 file")
+                    return self._reject_upload(400, "需以 multipart/form-data 上传 file")
                 boundary = ctype.split("boundary=", 1)[1].strip().strip('"').encode()
                 try:
                     n = int(self.headers.get("Content-Length", 0))
                 except ValueError:
-                    return self._err(400, "缺少 Content-Length")
+                    return self._reject_upload(400, "缺少 Content-Length")
                 if n <= 0:
-                    return self._err(400, "请求体为空")
+                    return self._reject_upload(400, "请求体为空")
                 if n > _MAX_UPLOAD_BYTES:
-                    return self._err(413, f"文件过大：上限 "
-                                          f"{_MAX_UPLOAD_BYTES // (1024 ** 3)} GB")
+                    return self._reject_upload(
+                        413, f"文件过大：上限 {_MAX_UPLOAD_BYTES // (1024 ** 3)} GB", n)
 
                 tmp_dir = Path(tempfile.mkdtemp(prefix="asr_web_"))
                 done = threading.Event()      # 转录结束/异常 → 停掉断连看门狗

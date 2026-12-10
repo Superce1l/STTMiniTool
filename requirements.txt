@@ -14,6 +14,9 @@ onnxruntime>=1.17.0
 numpy>=1.24.0
 soundfile>=0.12.0
 scipy>=1.10.0          # 说话者分离聚类（linkage/fcluster）＋音频重采样后备
+kaldi_native_fbank>=1.22  # 说话者分离模型的 fbank 前处理（diarize.py）；打包脚本也要定位它。
+                          # 此前两份依赖清单都没声明——开发机上它不是任何包的传递依赖，
+                          # 按 requirements 装出来的环境会在开启说话者分离时 ImportError。
 
 # 模型下载
 requests>=2.30.0

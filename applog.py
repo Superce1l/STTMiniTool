@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import datetime
+import os
 import sys
 import threading
 import traceback
 from pathlib import Path
 
-_LOCK = threading.Lock()
+# RLock：_write 在同一次持锁里「取句柄 + 写入」（_get_fh 内部也拿这把锁，
+# 可重入才不会自锁）。此前两步分开加锁，跨月换文件 / set_instance_suffix 时
+# 另一线程会把旧句柄关掉，本线程随即对已关闭的句柄 write → 那行日志静默丢失。
+_LOCK = threading.RLock()
 _DIR: Path | None = None
 _CURRENT_MONTH: str = ""
 _SUFFIX: str = ""          # 并行实例的文件名后缀（"-pid1234"），空 = 共用
@@ -30,6 +34,9 @@ _FH = None
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
+    override = os.environ.get("STTMINITOOL_BASE_DIR")   # 测试隔离，见 engine_types.base_dir
+    if override:
+        return Path(override)
     return Path(__file__).parent
 
 
@@ -60,12 +67,12 @@ def _get_fh():
 
 
 def _write(level: str, msg: str):
-    fh = _get_fh()
-    if fh is None:
-        return
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _LOCK:
+            fh = _get_fh()          # 与下面的 write 同一次持锁，句柄不会被并发关掉
+            if fh is None:
+                return
             fh.write(f"{ts} [{level}] {msg}\n")
             fh.flush()
     except Exception:
@@ -123,6 +130,22 @@ def set_instance_suffix(suffix: str) -> None:
             pass
         _FH = None
         _CURRENT_MONTH = ""
+
+
+def shutdown() -> None:
+    """关闭日志句柄（进程收尾时调用；之后的写入会按需重新打开）。
+
+    Windows 上文件被占用着所在目录就删不掉——测试隔离用的临时目录要在退出时
+    清掉，就得先关这个句柄（见 tests/common.py）。
+    """
+    global _FH
+    with _LOCK:
+        if _FH is not None:
+            try:
+                _FH.close()
+            except Exception:
+                pass
+        _FH = None
 
 
 def log_path() -> Path | None:

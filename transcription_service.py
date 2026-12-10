@@ -13,6 +13,7 @@ _dl_progress/settings/_transcribe_gate…）仍归 WebBackend 所有，方法经
 """
 from __future__ import annotations
 
+import re
 import traceback
 from pathlib import Path
 
@@ -25,6 +26,12 @@ from slicing import (_SLICE_THRESHOLD_SECS, _ffprobe_duration, _slice_plan,
                      parse_srt_to_segments, _rich_to_segments)
 
 BASE_DIR = base_dir()
+
+# 产物名的扩展名只接受「点 + 1~10 个 ASCII 字母数字」：其余形态（含空、含
+# Windows 非法字符或中文）不带到输出文件名里。
+_SAFE_SUFFIX_RE = re.compile(r"\.[0-9A-Za-z]{1,10}")
+# 单片 ffmpeg 切片的超时：畸形媒体让 ffmpeg 挂死时不能永久占着忙碌门。
+_FFMPEG_SLICE_TIMEOUT_SECS = 1800
 
 
 class TranscribeService:
@@ -43,33 +50,36 @@ class TranscribeService:
         # 且只有置位者能在 finally 里清 flag，避免先结束者清掉后到者的忙碌状态。
         if not self._transcribe_gate.acquire(blocking=False):
             raise RuntimeError("已有识别任务进行中，请稍候再试。")
-        path = opts.get("path")
-        if not path or not Path(path).exists():
-            raise RuntimeError("找不到音频文件。")
-        self._cancel = False
-        # 引擎侧取消事件（两引擎同契约）：crispasr 据此杀子进程；OpenVINO 在
-        # process_file 段间检查。「单片/单段转录中」也能立即取消。
-        cancel_ev = getattr(self.engine, "cancel_event", None)
-        if cancel_ev is not None:
-            cancel_ev.clear()
-        self._transcribing = True
-        _t0 = _time.monotonic()
-        eng_label, model_label = getattr(self, "_active_label", None) or self._current_selection()
-        log_transcribe(f"开始转录：{Path(path).name}"
-                       f"（{eng_label} · {model_label}，"
-                       f"语言={opts.get('language') or '自动'}"
-                       f"{'，分离' if opts.get('diarize') else ''}）")
-
-        def _cb(i, total, msg):
-            if progress_cb:
-                pct = min(99, int((i / max(total, 1)) * 100))
-                progress_cb(pct, msg)
-
-        # 视频 → 先抽音轨
-        audio_path = Path(path)
+        # acquire 之后的一切都在 try 内：此前「找不到音频文件」在 try 之前 raise，
+        # 跳过 finally 的 gate.release() → 忙碌门永不释放，之后所有转录（含队列
+        # 里的后续任务）都报「已有识别任务进行中」，直到重启。
         tmp_extra = None
         out_lock = None        # 产物跨进程锁（双开时同名字幕只许一个实例写）
         try:
+            path = opts.get("path")
+            if not path or not Path(path).exists():
+                raise RuntimeError("找不到音频文件。")
+            self._cancel = False
+            # 引擎侧取消事件（两引擎同契约）：crispasr 据此杀子进程；OpenVINO 在
+            # process_file 段间检查。「单片/单段转录中」也能立即取消。
+            cancel_ev = getattr(self.engine, "cancel_event", None)
+            if cancel_ev is not None:
+                cancel_ev.clear()
+            self._transcribing = True
+            _t0 = _time.monotonic()
+            eng_label, model_label = getattr(self, "_active_label", None) or self._current_selection()
+            log_transcribe(f"开始转录：{Path(path).name}"
+                           f"（{eng_label} · {model_label}，"
+                           f"语言={opts.get('language') or '自动'}"
+                           f"{'，分离' if opts.get('diarize') else ''}）")
+
+            def _cb(i, total, msg):
+                if progress_cb:
+                    pct = min(99, int((i / max(total, 1)) * 100))
+                    progress_cb(pct, msg)
+
+            # 视频 → 先抽音轨
+            audio_path = Path(path)
             # 语言：空字符串 / 自动检测 / auto → None（让引擎自动检测）
             _lang = (opts.get("language") or "").strip()
             if _lang in ("", "自动检测", "auto"):
@@ -151,7 +161,13 @@ class TranscribeService:
             # with_suffix 会把它当扩展名剥掉，产生残缺文件名）
             tag = _sanitize_tag(f"{eng_label} · {model_label}").replace(".", "·")
             p = Path(out_name)
-            out_name = f"{p.stem} [{tag}]{p.suffix}" if p.suffix else f"{p.stem} [{tag}]"
+            # 文件名主体同样是使用者可控的（上传名只去了目录成分）：Windows 文件名
+            # 非法字符 < > : " | ? * 会让最后写盘抛 OSError——整段转录白算。与标签
+            # 同一套清洗规则；结尾的点和空格 Windows 也不允许。
+            stem = _sanitize_tag(p.stem).rstrip(". ") or "transcript"
+            # 扩展名只保留「字母数字」的常规形态（非常规后缀一律不带到产物名里）
+            suffix = p.suffix if _SAFE_SUFFIX_RE.fullmatch(p.suffix) else ""
+            out_name = f"{stem} [{tag}]{suffix}" if suffix else f"{stem} [{tag}]"
             out_ref = srt_dir / out_name
             # 防呆：确认解析后仍在 subtitles/ 内
             try:
@@ -227,7 +243,7 @@ class TranscribeService:
         srt_path = res.output
         segments = _rich_to_segments(rich) if rich else parse_srt_to_segments(srt_path)
         saved = str(srt_path)
-        out_fmt = (self._settings_raw().get("output_format", "srt") or "srt").lower()
+        out_fmt = str(self._settings_raw().get("output_format") or "srt").lower()
         if out_fmt == "txt":
             try:
                 from subtitle_lines import write_transcript
@@ -320,9 +336,16 @@ class TranscribeService:
                        "-t", f"{end - start:.3f}",
                        "-i", str(audio_path), "-vn", "-ar", "16000", "-ac", "1",
                        "-f", "wav", str(seg_wav)]
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE,
-                                      creationflags=_NO_WINDOW)
+                try:
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE,
+                                          creationflags=_NO_WINDOW,
+                                          timeout=_FFMPEG_SLICE_TIMEOUT_SECS)
+                except subprocess.TimeoutExpired:
+                    # 畸形媒体让 ffmpeg 挂死时不能永久占着忙碌门（取消只在本层生效）
+                    raise RuntimeError(
+                        f"ffmpeg 切片超时（片 {i}/{len(plan)}，"
+                        f">{_FFMPEG_SLICE_TIMEOUT_SECS}s 无响应），已终止。")
                 if proc.returncode != 0 or not seg_wav.exists():
                     err = proc.stderr.decode(errors="replace").splitlines()
                     raise RuntimeError(

@@ -62,6 +62,30 @@ class TestSettingsStore(unittest.TestCase):
         self.path.write_text('[1, 2]', encoding="utf-8")
         self.assertEqual(self.store.read(), {})
 
+    def test_corrupt_file_backed_up_before_overwrite(self):
+        """回归：read() 把损坏文件当空设置，随后第一次 update 就把它盖掉——
+        使用者原本的设置（多半还能手工救回大半）就此消失，连个副本都没有。"""
+        self.path.write_text('{"backend": "crispasr", "theme": "dark"',
+                             encoding="utf-8")               # 半截 JSON
+        self.assertEqual(self.store.read(), {})
+        self.store.update({"b": 2})
+        baks = list(self.dir.glob("settings.json.corrupt-*.bak"))
+        self.assertEqual(len(baks), 1)
+        self.assertIn('"theme": "dark"', baks[0].read_text(encoding="utf-8"))
+        self.assertEqual(self.store.read(), {"b": 2})
+        self.store.update({"c": 3})                 # 文件已完好 → 不再留副本
+        self.assertEqual(len(list(self.dir.glob("settings.json.corrupt-*.bak"))), 1)
+
+    def test_non_dict_content_is_backed_up_too(self):
+        self.path.write_text("[1, 2]", encoding="utf-8")
+        self.store.update({"a": 1})
+        self.assertEqual(len(list(self.dir.glob("settings.json.corrupt-*.bak"))), 1)
+
+    def test_healthy_file_never_backed_up(self):
+        self.store.update({"a": 1})
+        self.store.update({"a": 2})
+        self.assertEqual(list(self.dir.glob("*.bak")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

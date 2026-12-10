@@ -73,6 +73,9 @@ def get_default_ffmpeg_dest() -> Path:
 # ── 音频提取 ──────────────────────────────────────────────────────────
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+# 提取超时（秒）：与 audio_io 的 ffmpeg 后援同口径。此前没有超时——ffmpeg 挂死
+# （损坏容器、网络盘）会把持有忙碌门的这次转录永久卡住。
+_EXTRACT_TIMEOUT_SECS = 1800
 
 
 def extract_audio_to_wav(
@@ -94,16 +97,33 @@ def extract_audio_to_wav(
         "-f", "wav",
         str(out_wav),
     ]
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         creationflags=_NO_WINDOW,
     )
+    try:
+        _out, err = proc.communicate(timeout=_EXTRACT_TIMEOUT_SECS)
+    except subprocess.TimeoutExpired:
+        # 杀整棵进程树，而不是只杀直接子进程：后者若留有后代，后代握着 stdout/
+        # stderr 管道不放，接下来排空管道的 communicate() 会一直等到它们退出——
+        # subprocess.run(timeout=) 正是这样，超时名存实亡（Windows 实测卡满孙进程
+        # 的寿命）。进程句柄还在本进程手里，PID 不可能被复用，按 PID 杀树是安全的。
+        if sys.platform == "win32" and proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, creationflags=_NO_WINDOW)
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+        raise RuntimeError(
+            f"ffmpeg 提取音轨超时（>{_EXTRACT_TIMEOUT_SECS // 60} 分钟），已终止。"
+            "请检查视频文件是否损坏，或先用其它工具转成音频再试。") from None
     if proc.returncode != 0:
-        err = proc.stderr.decode(errors="replace")
         last_line = next(
-            (l.strip() for l in reversed(err.splitlines()) if l.strip()), "未知错误"
+            (l.strip() for l in reversed(err.decode(errors="replace").splitlines())
+             if l.strip()),
+            "未知错误",
         )
         raise RuntimeError(f"ffmpeg 提取失败：{last_line}")
 

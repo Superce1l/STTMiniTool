@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
 import app as core
 from webview_backend import WebBackend
 

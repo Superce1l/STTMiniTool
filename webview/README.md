@@ -9,7 +9,10 @@ WebView 版（本分支唯一主线）与纯设计预览共用**同一份**前�
 ```
 webview/
 ├── index.html        壳 + 视图（音频 / 录制 / 模型 / 设置）
-├── css/app.css       设计系统（色彩 token、组件、响应式）
+├── css/
+│   ├── app.css       设计系统（色彩 token、组件、响应式）
+│   └── fonts.css     @font-face（生成物，勿手改；见下「字体」）
+├── fonts/            字体文件 woff2 ×110（约 4.4 MB）+ OFL 许可文本（生成物）
 ├── favicon.png       标签页图标（64px，由 assets/make_icon.py 生成）
 └── js/
     ├── bridge.js     window.QwenAPI 统一桥接层（传输抽象 + event bus + 请求超时）
@@ -59,6 +62,22 @@ webview/
 
 UI 只调用 `QwenAPI.transcribe()` 等抽象方法。文件选择走浏览器原生
 `<input type=file>` → 以 multipart 上传到本机 server。
+
+## 字体：随程序内置
+
+Space Grotesk（标题）、Noto Sans SC（正文）、Space Mono（等宽）三套字体都在 `fonts/` 里，
+不再从 fonts.googleapis.com 现取——离线可用，首屏也不受外网影响。三套均为
+SIL OFL 1.1，许可文本在 `fonts/OFL-*.txt`。
+
+`css/fonts.css` 与 `fonts/` 都是生成物，不要手改。更新字体（需联网）：
+
+```bash
+python scripts/fetch_fonts.py     # 向 Google Fonts CSS API 取当前版本，重写这两处
+```
+
+CJK 按 Google 的切片原样保留（Noto Sans SC 101 片）：浏览器只加载页面上实际出现的
+字符所在的切片。`tests/test_local_fonts.py` 守住「样式表引用的文件都在、页面不再
+引用外网字体」。
 
 ## 本地预览（纯设计，无后端）
 

@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
 import app as core
 from engine_types import TranscribeResult
 from subtitle_lines import write_transcript
@@ -67,6 +68,11 @@ class _OrchestrationCase(unittest.TestCase):
         core.SETTINGS_FILE.write_text("{}", encoding="utf-8")
         self.be = WebBackend()
         self.be._active_label = ("OpenVINO", "Qwen3-ASR-0.6B")
+        # 这两个「确保模型存在」在 OpenVINO 路径会真联网：_ensure_fa 缺对齐模型时
+        # 去 HF 下载 939MB（有网的机器真下、无网时每个用例干等 20s 超时）。编排
+        # 测试只关心调用契约，一律替换成空操作。
+        self.be._ensure_fa = lambda: False
+        self.be._ensure_diarization = lambda: False
         self.audio = self.d.parent / "唯一.flac"
         self.audio.write_bytes(b"RIFF....WAVE")   # 假引擎不读内容，仅需存在且非视频扩展名
 
@@ -158,6 +164,84 @@ class TestTranscribeOrchestration(_OrchestrationCase):
         self.be.engine = FakeEngine(self._ok_result())
         with self.assertRaisesRegex(RuntimeError, "找不到音频"):
             self._transcribe(path=str(self.d.parent / "不存在.flac"))
+
+    def test_gate_released_after_missing_audio(self):
+        """回归：输入文件缺失在旧实现里于 try 之前 raise，忙碌门永不释放——
+        队列里一个任务的输入文件丢失，后续所有任务都报「已有识别任务进行中」。"""
+        self.be.engine = FakeEngine(self._ok_result())
+        with self.assertRaises(RuntimeError):
+            self._transcribe(path=str(self.d.parent / "不存在.flac"))
+        self.assertTrue(self.be._transcribe_gate.acquire(blocking=False),
+                        "忙碌门在「找不到音频文件」后泄漏")
+        self.be._transcribe_gate.release()
+        self.assertFalse(self.be._transcribing)
+        # 之后正常转录照跑
+        res = self._transcribe()
+        self.assertEqual(len(res["segments"]), 2)
+
+    def test_output_name_sanitizes_windows_illegal_chars(self):
+        """上传名主体含 Windows 非法字符 → 清洗后再落盘，不能整段转录白算。"""
+        self.be.engine = FakeEngine(self._ok_result())
+        res = self._transcribe(name='mixtape?<final>.flac')
+        out = Path(res["srtPath"])
+        self.assertTrue(out.exists())
+        self.assertNotIn("?", out.name)
+        self.assertNotIn("<", out.name)
+        self.assertTrue(out.name.startswith("mixtape final ["))
+
+    def test_output_format_non_string_does_not_crash(self):
+        """手改 settings.json 把 output_format 写成数字：SRT 已落盘，不该把任务记成失败。"""
+        self.be.engine = FakeEngine(self._ok_result())
+        self.be.settings.update({"output_format": 123})
+        res = self._transcribe()
+        self.assertTrue(Path(res["srtPath"]).exists())
+
+
+class TestSettingsValidation(_OrchestrationCase):
+    """set_settings 逐键校验：坏值不能先落盘再把整个设置接口打死。"""
+
+    def test_bad_scale_does_not_poison_settings(self):
+        res = self.be.set_settings({"scale": None})    # 以前：先落盘 null，再 int(None) 抛异常
+        self.assertEqual(res["scale"], 100)
+        self.assertIsNone(self.be.settings.read().get("ui_scale"))   # 坏值不入库
+        self.assertEqual(self.be.get_settings()["scale"], 100)       # 之后读设置不再出错
+        self.assertEqual(self.be.set_settings({"scale": "125"})["scale"], 125)
+        self.assertEqual(self.be.set_settings({"scale": 99999})["scale"], 300)
+        self.assertEqual(self.be.set_settings({"scale": 5})["scale"], 50)
+
+    def test_none_string_setting_is_not_persisted(self):
+        res = self.be.set_settings({"mirror": None, "ffmpeg": None})
+        self.assertEqual((res["mirror"], res["ffmpeg"]), ("", ""))
+        self.assertIsNone(self.be.settings.read().get("hf_mirror"))
+
+    def test_tls_insecure_switch_roundtrip(self):
+        import downloader as D
+        self.addCleanup(D.set_tls_insecure, False)
+        D.set_tls_insecure(False)
+        self.assertFalse(self.be.get_settings()["tlsInsecure"])
+        self.assertTrue(self.be.set_settings({"tlsInsecure": True})["tlsInsecure"])
+        self.assertTrue(D._tls_insecure_ok())
+        self.assertFalse(self.be.set_settings({"tlsInsecure": False})["tlsInsecure"])
+        self.assertFalse(D._tls_insecure_ok())
+
+    def test_tls_insecure_string_false_never_persists_as_on(self):
+        """bool("false") 是 True：字符串形式的「关」若按 bool 落库，下次启动就变成开。"""
+        import downloader as D
+        self.addCleanup(D.set_tls_insecure, False)
+        for v in ("false", "0", "off", "", None, 0):
+            res = self.be.set_settings({"tlsInsecure": v})
+            self.assertIs(res["tlsInsecure"], False, repr(v))
+            self.assertIs(self.be.settings.read().get("tls_allow_unverified"), False, repr(v))
+            self.assertFalse(D._tls_insecure_ok(), repr(v))
+        self.assertTrue(self.be.set_settings({"tlsInsecure": True})["tlsInsecure"])
+        self.assertIs(self.be.settings.read().get("tls_allow_unverified"), True)
+
+    def test_truthy_is_strict_for_security_switches(self):
+        from webview_backend import _truthy
+        for v in (True, 1, "1", "true", "yes", "on", " True "):
+            self.assertTrue(_truthy(v), repr(v))
+        for v in (False, 0, "false", "no", "off", "", None, {}, []):
+            self.assertFalse(_truthy(v), repr(v))
 
 
 if __name__ == "__main__":

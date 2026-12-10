@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from common import *  # noqa: F401,F403
 
@@ -133,6 +134,30 @@ class TestSingleInstance(_StateDirMixin):
         c = IL.SingleInstance("t")
         self.assertTrue(c.acquire())
         c.release()
+
+    def test_write_state_goes_through_replacing_helper(self):
+        """state 写入走带重试的 atomic_replace：目标被别的进程短暂打开时裸 os.replace
+        会 PermissionError，对方就只看到「已在运行」却拿不到 URL。"""
+        a = IL.SingleInstance("t")
+        self.assertTrue(a.acquire())
+        try:
+            with mock.patch.object(IL, "atomic_replace", wraps=IL.atomic_replace) as m:
+                a.write_state(url="http://127.0.0.1:1/", note="中文")
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual(Path(m.call_args.args[1]), a.state_path)
+            st = a.read_state()
+            self.assertEqual((st["url"], st["note"], st["pid"]),
+                             ("http://127.0.0.1:1/", "中文", os.getpid()))
+            self.assertEqual(list(a.state_path.parent.glob("*.tmp")), [])
+        finally:
+            a.release()
+
+    def test_write_state_survives_unwritable_target(self):
+        a = IL.SingleInstance("t")
+        with mock.patch.object(IL, "atomic_replace", side_effect=PermissionError("busy")):
+            a.write_state(url="x")                # 不抛；临时文件不残留
+        self.assertEqual(a.read_state(), {})
+        self.assertEqual(list(a.state_path.parent.glob("*.tmp")), [])
 
 
 class TestAtomicWriteConcurrent(unittest.TestCase):

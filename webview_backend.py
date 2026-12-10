@@ -27,6 +27,19 @@ from transcription_service import TranscribeService
 
 BASE_DIR = Path(__file__).resolve().parent
 
+
+def _truthy(v) -> bool:
+    """设置值的宽松布尔：只有真正的 True / 1 / "1" / "true" / "yes" / "on" 算开。
+
+    安全相关开关（如「允许证书不受信任」）不能直接 bool(v)——手改成字符串
+    "false" 会被当成开。
+    """
+    if v is True:
+        return True
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v == 1
+    return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
+
 # ── 模型目录（拆分为 model_catalog.py；此处兼容再导出全部符号）────────
 # tests/ 与 cli_mode 仍从 webview_backend 导入 _MODEL_CATALOG 等。
 from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _WHISPER_SIZES,
@@ -1347,9 +1360,17 @@ class WebBackend(TranscribeService):
     # ── 设置（读写既有 settings.json）───────────────────────
     def get_settings(self) -> dict:
         s = self.settings.read()
+
+        def _scale(v):
+            # 坏值（手改 JSON、旧请求残留）不能让整个设置接口抛异常——那会让
+            # 设置页永远打不开，只能手改 settings.json 才能恢复。
+            try:
+                return max(50, min(300, int(v)))
+            except (TypeError, ValueError):
+                return 100
         # 简繁词汇转换已从设置页移除：引擎固定输出模型原文（简体）。
         return {
-            "scale": int(s.get("ui_scale", 100)),
+            "scale": _scale(s.get("ui_scale", 100)),
             "modelDir": s.get("model_dir", ""),
             "format": s.get("output_format", "srt"),
             "mirror": s.get("hf_mirror", ""),
@@ -1362,7 +1383,36 @@ class WebBackend(TranscribeService):
             # 与 app._vad_segment_auto）；settings.json 里的旧键忽略不读。
             "modelMode": (s.get("model_mode") if s.get("model_mode") in ("basic", "advanced")
                           else "basic"),
+            # 证书验证失败时，是否仍「不验证」地下载**没有哈希保护**的文件
+            # （默认关；有哈希保护的下载不受影响，见 downloader._download_file_impl）
+            "tlsInsecure": _truthy(s.get("tls_allow_unverified", False)),
         }
+
+    # 设置值的类型归一：入库前逐键校验。此前只有 faQuant 有白名单，其余原样
+    # 落盘——一次 scale:null 之类的请求会先被写进 settings.json，之后每次读
+    # 设置都抛异常。
+    _STR_KEYS = ("format", "mirror", "ffmpeg", "theme", "uiLang", "modelMode")
+
+    @classmethod
+    def _normalize_setting(cls, k: str, v):
+        """返回 (是否写入, 归一后的值)。"""
+        if k == "faQuant":
+            # FA 量化档白名单：q4/q5/q8/f16（bf16 视同 f16，见 downloader）
+            return (str(v) in ("q4", "q5", "q8", "f16", "bf16")), v
+        if k == "scale":
+            try:
+                return True, max(50, min(300, int(v)))
+            except (TypeError, ValueError):
+                return False, None
+        if k == "tlsInsecure":
+            # 与读取、套用两侧同一套严格布尔：bool("false") 是 True，字符串形式的
+            # 「关」落库后下次启动就变成「开」
+            return True, _truthy(v)
+        if k in cls._STR_KEYS:
+            if v is None:
+                return False, None
+            return True, str(v)
+        return True, v
 
     def set_settings(self, patch: dict) -> dict:
         old_model_dir = self._model_dir()
@@ -1371,11 +1421,11 @@ class WebBackend(TranscribeService):
         key_map = {"scale": "ui_scale", "format": "output_format",
                    "mirror": "hf_mirror", "ffmpeg": "ffmpeg_path", "theme": "appearance",
                    "uiLang": "ui_lang", "modelMode": "model_mode",
-                   "faQuant": "crisp_fa_quant"}
+                   "faQuant": "crisp_fa_quant", "tlsInsecure": "tls_allow_unverified"}
         for k, v in patch.items():
             if k in key_map:
-                # FA 量化档白名单：q4/q5/q8/f16（bf16 视同 f16，见 downloader）
-                if k == "faQuant" and str(v) not in ("q4", "q5", "q8", "f16", "bf16"):
+                ok, v = self._normalize_setting(k, v)
+                if not ok:
                     continue
                 mapped[key_map[k]] = v
         # 模型下载位置：非空 → 创建目录并记绝对路径；空 → 回退默认（exe 旁 ov_models/）。
@@ -1409,6 +1459,9 @@ class WebBackend(TranscribeService):
                 self._theme_cb(patch["theme"])
             except Exception:
                 pass
+        if "tlsInsecure" in patch:
+            self._apply_tls_insecure(mapped.get("tls_allow_unverified",
+                                                 self.settings.read().get("tls_allow_unverified")))
         result = self.get_settings()
         if getattr(self, "_model_dir_changed", False):
             result["modelDirChanged"] = True
@@ -1441,6 +1494,14 @@ class WebBackend(TranscribeService):
         except Exception:
             pass
 
+    def _apply_tls_insecure(self, ok):
+        """把「允许证书不受信任时继续下载」套用到下载模块（默认关）。"""
+        try:
+            import downloader as _dl
+            _dl.set_tls_insecure(_truthy(ok))
+        except Exception:
+            pass
+
     def _apply_runtime_prefs(self):
         """启动时把持久化偏好一次套用到各引擎模块全域。
 
@@ -1450,6 +1511,7 @@ class WebBackend(TranscribeService):
         s = self._settings_raw()
         self._apply_mirror(s.get("hf_mirror", ""))
         self._apply_output_format(s.get("output_format", "srt"))
+        self._apply_tls_insecure(s.get("tls_allow_unverified", False))
 
     # ── 转录队列（transcription_queue.TaskQueue 的包装 + 磁盘持久化）───────
     #   语义：
@@ -1481,8 +1543,15 @@ class WebBackend(TranscribeService):
             else:
                 self._archive_job(kind, job)
                 self._prune_archive()
-        self._emit("queue", {"kind": kind, **job,
-                             "hasResult": jid in self._job_results})
+        payload = {"kind": kind, **job, "hasResult": jid in self._job_results}
+        if not hidden and kind in ("finished", "failed", "cancelled"):
+            # 「查看 / 重试」按钮依据的两个派生字段只在 queue_status 快照里附加
+            # 过：前端处理失败事件时只合并事件字段、不刷新快照，行上就一直
+            # 没有 retryable——要等下一次别的队列操作才冒出来。事件里一并带上。
+            has_audio = self.queue_audio_path(jid) is not None
+            payload["hasAudio"] = has_audio
+            payload["retryable"] = kind in ("failed", "cancelled") and has_audio
+        self._emit("queue", payload)
         if hidden and kind in ("finished", "failed", "cancelled"):
             # 录音分段的临时任务：终态即从列表移除，避免长会话里无限累积
             self._tx_queue.drop(jid)
@@ -1517,12 +1586,34 @@ class WebBackend(TranscribeService):
 
     @staticmethod
     def _write_json(path: Path, obj: dict) -> None:
-        """原子写 JSON（先写临时名再 replace，进程被杀不留半截文件）。"""
+        """原子写 JSON（唯一临时名 + 原子替换，进程被杀不留半截文件）。
+
+        临时名用 mkstemp 生成：固定名 meta.json.tmp 在双实例／杀软占用时会互相
+        截断或 replace 失败；meta 写丢的任务重启后会被当成脏目录清掉。
+        """
+        import os
+        import tempfile
+        try:
+            from instance_lock import atomic_replace
+        except Exception:
+            atomic_replace = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                            prefix=path.name + ".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(obj, ensure_ascii=False))
+                if atomic_replace is not None:
+                    atomic_replace(tmp_name, str(path))
+                else:
+                    os.replace(tmp_name, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except Exception:
             traceback.print_exc()
 
@@ -1596,6 +1687,9 @@ class WebBackend(TranscribeService):
             for jid in drop:
                 self._archive.pop(jid, None)
                 self._job_results.pop(jid, None)
+                # 重启恢复的归档任务会把归档目录登记进 _job_spool，这里要一并
+                # 摘掉，否则留下指向已删目录的陈旧映射
+                self._job_spool.pop(jid, None)
                 self._rm_spool_dir(self._queue_archive / jid)
         except Exception:
             traceback.print_exc()
@@ -1653,7 +1747,11 @@ class WebBackend(TranscribeService):
             safe = "upload"
         suffix = Path(safe).suffix
         dest = spool / ("input" + suffix)
-        shutil.move(str(src), str(dest))
+        try:
+            shutil.move(str(src), str(dest))
+        except Exception:
+            self._rm_spool_dir(spool)      # 跨盘复制失败／源文件被占用 → 别留下空目录
+            raise
         fields = fields or {}
         opts = {
             "path": str(dest),
@@ -1706,15 +1804,15 @@ class WebBackend(TranscribeService):
             # self._cancel 上。
             try:
                 res = self.transcribe(opts, progress_cb=_progress)
+                if box is not None:
+                    box["result"] = res      # 先写结果、后置位事件
             except BaseException as e:
                 if box is not None:
                     box["error"] = e
                 raise
             finally:
                 if done_event is not None:
-                    done_event.set()
-            if box is not None:
-                box["result"] = res
+                    done_event.set()          # 等待方醒来时 box 一定已就绪
             return res
 
         import uuid as _uuid
@@ -1817,7 +1915,14 @@ class WebBackend(TranscribeService):
                 on_job(jid)
             except Exception:
                 pass
-        ev.wait()
+        # 带超时轮询，而不是无限等事件：任务若在「排队中／已暂停」被取消，
+        # TaskQueue 对未启动的任务是直接跳过——执行体不跑，done_event 永不
+        # 置位。纯等事件会让这个 HTTP 线程连同上传临时目录永久挂起（录音页
+        # 后续分段全部卡死）。
+        while not ev.wait(0.5):
+            st = self._tx_queue.state_of(jid)
+            if st == "cancelled" or st is None:      # 已终态且被移除（hidden）
+                raise RuntimeError("已取消。")
         if "error" in box:
             raise box["error"]
         return box.get("result") or {}
@@ -1891,11 +1996,19 @@ class WebBackend(TranscribeService):
         return ok
 
     def queue_clear_finished(self) -> dict:
-        """清空「已完成/失败/已取消」的列表项（结果缓存与暂存一并释放）。"""
+        """清空「已完成/失败/已取消」的列表项（结果缓存与归档一并释放）。
+
+        归档目录要显式删：本会话完成的任务在入档时已把目录从 _job_spool 摘掉，
+        只调 _drop_spool 删不到它——结果是「清空」后它们重启又回来，而重启恢复
+        的任务却被连归档输入一起删掉，同一个按钮两种语义。close_queue 的文档
+        把「清空已完成」定为彻底清除，这里统一按它执行。
+        """
         gone = self._tx_queue.clear_finished()      # 返回被移除的 id 列表
         for jid in gone:
             self._job_results.pop(jid, None)
+            self._archive.pop(jid, None)
             self._drop_spool(jid)
+            self._rm_spool_dir(self._queue_archive / jid)
         return {"ok": True, "removed": len(gone), "queue": self.queue_status()}
 
     def queue_pause(self) -> bool:

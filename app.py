@@ -10,10 +10,14 @@ app.py — ASR 引擎层（OpenVINO CPU 核心）
 """
 from __future__ import annotations
 
-# ── UTF-8 模式：在所有其他 import 之前设置 ────────────────────────────
-# 解决 Traditional Chinese Windows（cp950）上第三方包用系统默认编码
-# 读取 UTF-8 文件时出现 "utf-8 codec can't decode byte 0xa6" 的问题。
-# PYTHONUTF8=1 等效于 `python -X utf8`，让所有 open() 默认使用 UTF-8。
+# ── 标准流编码兜底：在所有其他 import 之前 ────────────────────────────
+# 解决 Traditional Chinese Windows（cp950）上 print 中文到 cp950 console 出错的
+# 问题：把 stdout/stderr 重新包成 UTF-8（errors=replace）。
+# 注意：解释器此时早已启动，再设 PYTHONUTF8 **不会**让当前进程进入 UTF-8 模式
+# （那要在启动前决定，等效于 `python -X utf8`；发行版由打包参数
+# --python-option "X utf8" 负责）。这里的环境变量只对之后启动的子进程有效；
+# 当前进程 open() 的默认编码仍是系统代码页——项目内的文件 I/O 一律显式
+# encoding="utf-8"，不依赖这行。
 import os as _os, sys as _sys, io as _io
 _os.environ.setdefault("PYTHONUTF8", "1")
 # 同步修正 stdout/stderr（避免 print 中文在 cp950 console 出错）
@@ -284,7 +288,9 @@ def _split_to_lines(text: str) -> list[str]:
 
     断句规则（英文/中文统一）：
     1. 所有标点（,.!?;: 及中文，。？！；：…—）→ 立即切行，标点不输出
-    2. 英文整字为最小单位，词前补空格（词界）
+       例外：夹在两个数字之间的小数点／千分位逗号（3.14、1,000）不是句界
+    2. 英文整字为最小单位，词前补空格（词界）；词内的撇号与连字符属于这个词
+       （don't、state-of-the-art、GPT-4）
     3. MAX_CHARS 保护：超限才强制换行
     """
     if "<asr_text>" in text:
@@ -304,6 +310,12 @@ def _split_to_lines(text: str) -> list[str]:
 
         # ── 标点符号：切行，标点不加入输出（隐藏）────────────────────
         if ch in PUNCT:
+            # 旧实现在这里把 3.14 切成「3」/「14」、把 1,000 切成两行
+            if (ch in ".," and 0 < i < len(text) - 1
+                    and text[i - 1].isdigit() and text[i + 1].isdigit()):
+                buf += ch
+                i += 1
+                continue
             if buf.strip():
                 lines.append(buf.strip())
             buf = ""
@@ -313,8 +325,17 @@ def _split_to_lines(text: str) -> list[str]:
         # ── 英文单字：整字收集，词前补空格（词界）────────────────────
         if ch.isalpha() and ord(ch) < 128:
             j = i
-            while j < len(text) and text[j].isalpha() and ord(text[j]) < 128:
-                j += 1
+            while j < len(text):
+                c = text[j]
+                if c.isalnum() and ord(c) < 128:
+                    j += 1
+                # 词内的撇号／连字符（后面还接着字母数字）：don't、well-known、GPT-4。
+                # 旧实现在这里断词，再给后半截补空格 → 「don' t」「state- of- the- art」
+                elif (c in "'’-" and j + 1 < len(text)
+                        and text[j + 1].isalnum() and ord(text[j + 1]) < 128):
+                    j += 1
+                else:
+                    break
             word = text[i:j]
             prefix = " " if buf and not buf.endswith(" ") else ""
             if len(buf) + len(prefix) + len(word) > MAX_CHARS and buf.strip():

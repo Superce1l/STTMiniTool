@@ -82,6 +82,8 @@ def setup_kill_on_close_job():
         k32.SetInformationJobObject.argtypes = [
             wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        # 默认 restype 是 32 位 c_int：伪句柄 -1 靠符号扩展碰巧对上 64 位 HANDLE
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
 
         job = k32.CreateJobObjectW(None, None)
         if not job:

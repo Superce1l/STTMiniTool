@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
 from transcription_queue import TaskQueue
 
 
@@ -170,6 +171,35 @@ class TestTaskQueue(_QCase):
         with self.assertRaisesRegex(RuntimeError, "已关闭"):
             self.q.submit(lambda ce: "x")          # 关闭后拒绝新任务
 
+    def test_state_of_tracks_lifecycle(self):
+        """同步等待方靠它判定「排队中被取消、执行体不会跑」，None = 任务已不存在。"""
+        gate = threading.Event()
+        jid = self.q.submit(lambda ce: (gate.wait(timeout=5), "x")[1], label="s")
+        wait_until(lambda: self.q.state_of(jid) == "running", msg="not running")
+        gate.set()
+        wait_until(lambda: self.q.state_of(jid) == "finished", msg="not finished")
+        self.assertIsNone(self.q.state_of("nope"))
+
+    def test_base_exception_in_job_is_recorded_and_queue_continues(self):
+        """执行体抛 SystemExit：任务落 failed、worker 不死、后续任务照跑。"""
+        ran = []
+
+        def quit_(ce):
+            raise SystemExit(3)
+
+        def ok(ce):
+            ran.append("ok")
+            return "ok"
+
+        ja = self.q.submit(quit_, label="bad")
+        jb = self.q.submit(ok, label="good")
+        wait_until(lambda: ran, msg="worker died after BaseException")
+        st = {j["id"]: j for j in self.q.status()}
+        self.assertEqual(st[ja]["state"], "failed")            # 不再是幽灵 running
+        self.assertIn("SystemExit", st[ja]["error"])
+        self.assertEqual(st[jb]["state"], "finished")
+        self.assertEqual(self._events_for(ja), ["queued", "started", "failed"])
+
 
 class TestTaskQueuePause(_QCase):
     """暂停/恢复语义：刷新/断连=暂停运行中、保留排队（issue 反馈拍板）。"""
@@ -271,6 +301,29 @@ class TestTaskQueuePause(_QCase):
         wait_until(lambda: self._states()[jid] == "finished")
         self.assertEqual(self.q.job_result(jid), {"segments": [1, 2]})
         self.assertIsNone(self.q.job_result("nope"))
+
+    def test_paused_with_pending_jobs_does_not_busy_spin(self):
+        """暂停且仍有排队任务时 worker 必须睡眠等待，而不是空转烧 CPU。
+
+        回归：_take 在暂停时直接回 None，_run 又因「还有未终态任务」不能退出
+        → 无休眠循环，实测 3s 墙钟烧 3s CPU。重启恢复未完成队列、批量中刷新
+        /断连都会进入这个状态。
+        """
+        self.q.pause()
+        self.q.submit(lambda ce: "a", label="a")
+        self.q.submit(lambda ce: "b", label="b")
+        wait_until(lambda: self.q._thread is not None and self.q._thread.is_alive(),
+                   msg="worker not running")
+        time.sleep(0.3)                           # 让 worker 进入等待
+        t0 = time.process_time()
+        time.sleep(1.0)
+        cpu = time.process_time() - t0
+        self.assertLess(cpu, 0.3, f"worker busy-spinning: {cpu:.2f}s CPU in 1.0s wall")
+        self.assertEqual(sorted(self._states().values()), ["queued", "queued"])
+
+        self.q.resume()                           # 恢复后照常执行
+        wait_until(lambda: sorted(self._states().values()) == ["finished", "finished"],
+                   msg="not finished after resume")
 
 
 def with_lock(lk, fn, *a):

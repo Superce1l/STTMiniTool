@@ -4,8 +4,11 @@
   • 纯函数（清单覆盖 / 主机名单 / pin 读写）——无网络无磁盘依赖（pin 用临时目录）
   • HTTP 流程（本机 ThreadingHTTPServer 回环）——成功 / 截断 / TOFU 篡改 / 断点续传
 """
+import hashlib
 import json
 import re
+import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,6 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
 
+import common  # noqa: F401  测试隔离（临时 BASE_DIR / STATE_DIR），须先于项目模块导入
 import downloader as D
 
 
@@ -57,10 +61,34 @@ class TestSha256Manifest(unittest.TestCase):
             "v0.8.44/crispasr-windows-x86_64-vulkan.zip"))
 
     def test_mirror_rewrite_keeps_key(self):
-        """镜像只换域名：官方 URL 与镜像 URL 推导出同一把键。"""
+        """镜像只换域名：哈希键始终从**官方 URL** 推导，与实际请求的域名无关。
+
+        旧版这条断言对同一个 URL 调两次再比较——恒真，什么都锁不住。
+        """
         official = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf"
+        self.addCleanup(D.set_mirror, "")
+        D.set_mirror("https://hf-mirror.com")
+        mirrored = D._apply_mirror(official)
+        self.assertEqual(
+            mirrored, "https://hf-mirror.com/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf")
+        self.assertIsNone(D._sha_key_for_url(mirrored))     # 镜像域名推不出清单键
         self.assertEqual(D._sha_key_for_url(official),
-                         D._sha_key_for_url(official))
+                         "cstr/qwen3-asr-1.7b-GGUF/x.gguf")
+        # GitHub 来源不套镜像
+        gh = "https://github.com/a/b/releases/download/v1/x.zip"
+        self.assertEqual(D._apply_mirror(gh), gh)
+
+    def test_set_mirror_normalizes_scheme(self):
+        """填裸域名要补 https://；空串恢复官方来源；解析不出主机的当作没设。"""
+        self.addCleanup(D.set_mirror, "")
+        D.set_mirror("hf-mirror.com/")
+        self.assertEqual(D._apply_mirror("https://huggingface.co/x/y"),
+                         "https://hf-mirror.com/x/y")
+        D.set_mirror("")
+        self.assertEqual(D._apply_mirror("https://huggingface.co/x/y"),
+                         "https://huggingface.co/x/y")
+        D.set_mirror("://")
+        self.assertEqual(D._MIRROR_BASE, "")
 
 
 class TestTlsFallbackGuard(unittest.TestCase):
@@ -83,6 +111,102 @@ class TestTlsFallbackGuard(unittest.TestCase):
                 D._download_file("https://evil.example.com/x.bin",
                                  Path(tempfile.gettempdir()) / "unused")
         m.assert_called_once()   # 未发生第二次（降级）请求
+
+    # ── 证书失败时「降不降级」的判定 ────────────────────────────────
+    # 「证书验证失败」本身正是中间人可主动制造的现象，所以降级与否取决于这次
+    # 下载有没有哈希保护（清单哈希 / TOFU pin），而不是只看主机名单。
+    _NOHASH_URL = "https://huggingface.co/someone/some-repo/resolve/main/config.json"
+
+    def _cert_fail_once(self, body=b"payload"):
+        """首次 urlopen 抛证书错误；记录每次调用拿到的 context。"""
+        calls = []
+
+        def fake(req, timeout=None, context=None):
+            calls.append(context)
+            if len(calls) == 1:
+                raise urllib.error.URLError(reason=ssl_cert_error())
+            return _FakeResp(body)
+
+        return calls, fake
+
+    def _tmp_dest(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return Path(td.name) / "cfg.bin"
+
+    def test_cert_failure_without_hash_refused_by_default(self):
+        """名单内主机 + 无哈希保护 → 默认拒绝降级：只请求一次、不落盘、给出可读原因。"""
+        import ssl as _ssl
+        self.assertFalse(D._tls_insecure_ok())
+        calls, fake = self._cert_fail_once()
+        dest = self._tmp_dest()
+        with mock.patch.object(D.urllib.request, "urlopen", side_effect=fake):
+            with self.assertRaisesRegex(RuntimeError, "没有哈希校验保护"):
+                D._download_file(self._NOHASH_URL, dest)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].verify_mode, _ssl.CERT_REQUIRED)   # 首次照常验证
+        self.assertFalse(dest.exists())
+
+    def test_cert_failure_without_hash_downgrades_only_when_opted_in(self):
+        """使用者显式开启后才降级，且第二次请求确实用「不验证」的 context。"""
+        import ssl as _ssl
+        self.addCleanup(D.set_tls_insecure, False)
+        D.set_tls_insecure(True)
+        calls, fake = self._cert_fail_once(b"cfg-data")
+        dest = self._tmp_dest()
+        with mock.patch.object(D.urllib.request, "urlopen", side_effect=fake):
+            D._download_file(self._NOHASH_URL, dest)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].verify_mode, _ssl.CERT_NONE)
+        self.assertEqual(dest.read_bytes(), b"cfg-data")
+
+    def test_tls_switch_is_strictly_boolean(self):
+        """bool("false") 是 True：字符串形式的「关」不能把开关打开（设置层先归一成布尔）。"""
+        self.addCleanup(D.set_tls_insecure, False)
+        for v in ("false", "0", "true", "yes", "", None, 0, 2):
+            D.set_tls_insecure(v)
+            self.assertFalse(D._tls_insecure_ok(), repr(v))
+        D.set_tls_insecure(True)
+        self.assertTrue(D._tls_insecure_ok())
+        D.set_tls_insecure(1)
+        self.assertTrue(D._tls_insecure_ok())
+
+    def test_cert_failure_with_manifest_hash_downgrades_by_default(self):
+        """有清单哈希的下载仍自动降级：完整性由下载后的 SHA256 校验保证。"""
+        import ssl as _ssl
+        body = b"model-weights"
+        key = D._sha_key_for_url(
+            "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf")
+        calls, fake = self._cert_fail_once(body)
+        dest = self._tmp_dest()
+        url = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf"
+        with mock.patch.dict(D._SHA256_MANIFEST, {key: hashlib.sha256(body).hexdigest()}):
+            with mock.patch.object(D.urllib.request, "urlopen", side_effect=fake):
+                D._download_file(url, dest)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].verify_mode, _ssl.CERT_NONE)
+        self.assertEqual(dest.read_bytes(), body)
+
+    def test_manifest_hash_mismatch_after_downgrade_deleted(self):
+        """降级通道上拿到的内容与清单不符 → 删档抛错（清单哈希是这条通道的唯一防线）。"""
+        key = D._sha_key_for_url(
+            "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf")
+        calls, fake = self._cert_fail_once(b"TAMPERED")
+        dest = self._tmp_dest()
+        url = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/x.gguf"
+        with mock.patch.dict(D._SHA256_MANIFEST, {key: hashlib.sha256(b"real").hexdigest()}):
+            with mock.patch.object(D.urllib.request, "urlopen", side_effect=fake):
+                with self.assertRaisesRegex(RuntimeError, "与预期值不符"):
+                    D._download_file(url, dest)
+        self.assertFalse(dest.exists())
+        self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+    def test_ssl_ctx_never_returns_unverified(self):
+        """_ssl_ctx 的兜底不得再是 CERT_NONE（那条路没有主机名单也没有哈希）。"""
+        import ssl as _ssl
+        ctx = D._ssl_ctx()
+        self.assertEqual(ctx.verify_mode, _ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
 
 
 class TestPins(unittest.TestCase):
@@ -111,16 +235,34 @@ def ssl_cert_error():
         return OSError("CERTIFICATE_VERIFY_FAILED")
 
 
+class _FakeResp:
+    """urlopen 的替身：够 _download_file_impl 读 headers / read / close 即可。"""
+
+    def __init__(self, body=b"", status=200):
+        self._body = body
+        self.status = status
+        self.headers = {"Content-Length": str(len(body))}
+
+    def read(self, n=-1):
+        n = len(self._body) if n is None or n < 0 else n
+        chunk, self._body = self._body[:n], self._body[n:]
+        return chunk
+
+    def close(self):
+        pass
+
+
 class _Server(ThreadingHTTPServer):
     """可编程回环服务器：按 payload/mode 应答。daemon_threads = True。"""
     daemon_threads = True
     payload = b""
     declare_extra = 0        # Content-Length 多声明的字节数（模拟静默截断）
     support_range = False    # 是否支持 Range（断点续传 206）
+    rst_after = None         # 发这么多字节后强制 RST（模拟连接被重置；None = 不用）
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):      # 静默测试输出
+    def log_message(self, *a):      # 静音测试输出
         pass
 
     def do_GET(self):
@@ -138,6 +280,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(total))
         self.end_headers()
+        cut = type(self.server).rst_after
+        if cut is not None:
+            self.wfile.write(payload[:cut])
+            self.wfile.flush()
+            # SO_LINGER=0 再 close → 对端收到 RST（读循环抛 ConnectionResetError），
+            # 而不是读到 EOF 的「静默截断」——这是残档留在磁盘上的那条真实路径。
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER,
+                struct.pack("hh", 1, 0) if sys.platform == "win32" else struct.pack("ii", 1, 0))
+            self.connection.close()
+            self.close_connection = True
+            return
         self.wfile.write(payload)
 
 
@@ -159,10 +313,11 @@ class TestDownloadFileHttp(unittest.TestCase):
             self._thread.join(timeout=5)
         self._td.cleanup()
 
-    def _serve(self, payload, declare_extra=0, support_range=False):
+    def _serve(self, payload, declare_extra=0, support_range=False, rst_after=None):
         type(self.srv).payload = payload
         type(self.srv).declare_extra = declare_extra
         type(self.srv).support_range = support_range
+        type(self.srv).rst_after = rst_after
         import threading
         self._thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self._thread.start()
@@ -178,7 +333,6 @@ class TestDownloadFileHttp(unittest.TestCase):
 
     def test_tofu_tamper_detected_on_redownload(self):
         """同 URL 内容被替换（同长度）→ 哈希与首下载 pin 不符，删档报错。"""
-        import hashlib
         self._serve(b"A" * 4096)
         D._download_file(self.url, self.dest, pin_scope=self.scope)
         first = self.dest.read_bytes()
@@ -209,6 +363,79 @@ class TestDownloadFileHttp(unittest.TestCase):
         partial.write_bytes(payload[:8000])     # 预置残档（模拟上次中断）
         D._download_file(self.url, self.dest)
         self.assertEqual(self.dest.read_bytes(), payload)
+
+    # ── 残档不得出现在正式路径上 ────────────────────────────────────
+    def test_reset_midstream_never_leaves_file_at_final_path(self):
+        """回归：连接中途被重置 → 正式路径上不能留下任何文件。
+
+        旧实现直接写 dest：异常路径不清理，残档留在最终路径；而各下载入口与
+        quick_check 只看存在性，一次连接重置就能让模型被永久当成「已下载」。
+        """
+        payload = b"Q" * 65536
+        self._serve(payload, rst_after=30000)
+        with self.assertRaises((OSError, RuntimeError)):
+            D._download_file(self.url, self.dest)
+        self.assertFalse(self.dest.exists(), "残档出现在了正式路径上")
+        self.assertFalse(D._file_is_real(self.dest))
+
+    def test_reset_midstream_keeps_part_and_resumes(self):
+        """被重置后 .part 留着（下次续传），续传完成后才出现正式文件。"""
+        payload = bytes(range(256)) * 256       # 64KB
+        self._serve(payload, rst_after=30000)
+        try:
+            D._download_file(self.url, self.dest)
+            raised = None
+        except (OSError, RuntimeError) as e:    # RST → OSError；个别平台可能是 FIN
+            raised = e
+        part = self.dest.with_name(self.dest.name + ".part")
+        self.assertFalse(self.dest.exists())
+        if raised is None:                      # 整档竟已收全（不应发生）
+            self.fail("server reset but download reported success")
+        # 第二次：服务器恢复正常并支持 Range → 补全
+        if self._thread:
+            self.srv.shutdown()
+            self._thread.join(timeout=5)
+            self._thread = None
+        self._serve(payload, support_range=True)
+        D._download_file(self.url, self.dest)
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(part.exists(), "落成正式文件后 .part 应消失")
+
+    def test_lfs_pointer_at_dest_is_replaced_not_appended(self):
+        """git clone 未装 git-lfs 留下的 130 字节指针：必须整个重下，
+        不能从指针末尾「续传」把真文件接在指针文本后面。"""
+        payload = bytes(range(128)) * 300
+        pointer = (b"version https://git-lfs.github.com/spec/v1\n"
+                   b"oid sha256:" + b"a" * 64 + b"\nsize " +
+                   str(len(payload)).encode() + b"\n")
+        self.dest.write_bytes(pointer)
+        self._serve(payload, support_range=True)
+        D._download_file(self.url, self.dest)
+        self.assertEqual(self.dest.read_bytes(), payload)
+
+    def test_whisper_short_circuit_ignores_leftover_part(self):
+        """下载中断后 quick_check 必须判「未下载」（.part 不算数）。"""
+        fname = D.whisper_ggml_filename("base")
+        d = self.scope / "crispasr"
+        d.mkdir()
+        (d / (fname + ".part")).write_bytes(b"half")
+        self.assertFalse(D.quick_check_whisper_ggml(d, "base"))
+        self.assertTrue(D.missing_files_whisper_ggml(d, "base"))
+
+    def test_whisper_quick_check_only_accepts_root_file(self):
+        """与 download_whisper_ggml / missing_files_whisper_ggml / 引擎加载同口径：只看根目录。
+
+        旧实现递归找子目录：模型只在子目录里时这里报「已就绪」，加载时就不下载，
+        随后因根目录没有文件而失败。
+        """
+        fname = D.whisper_ggml_filename("base")
+        d = self.scope / "crispasr"
+        (d / "models").mkdir(parents=True)
+        (d / "models" / fname).write_bytes(b"\x00" * 200)
+        self.assertFalse(D.quick_check_whisper_ggml(d, "base"))
+        self.assertEqual(D.missing_files_whisper_ggml(d, "base"), [fname])
+        (d / fname).write_bytes(b"\x00" * 200)
+        self.assertTrue(D.quick_check_whisper_ggml(d, "base"))
 
 
 class TestAlignerLocation(unittest.TestCase):

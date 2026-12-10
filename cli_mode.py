@@ -31,8 +31,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -72,7 +74,10 @@ def _use_scratch_settings(core) -> Path:
     global _ORIG_SETTINGS
     real = Path(core.SETTINGS_FILE)
     _ORIG_SETTINGS = real
-    tmp = Path(tempfile.mkdtemp(prefix="sttminitool-cli-")) / "settings.json"
+    tmp_dir = tempfile.mkdtemp(prefix="sttminitool-cli-")
+    # 进程退出即清：此前每次 CLI 运行都在 %TEMP% 留一个目录（Agent 一晚跑几百次）
+    atexit.register(shutil.rmtree, tmp_dir, ignore_errors=True)
+    tmp = Path(tmp_dir) / "settings.json"
     try:
         if real.exists():
             shutil.copyfile(real, tmp)
@@ -249,9 +254,9 @@ def cmd_transcribe(args) -> int:
             if args.output and len(args.audio) == 1:
                 dest = Path(args.output)
                 if args.format == "json":
+                    from subtitle_lines import atomic_write_text   # 其余格式皆原子落盘，JSON 同样
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(json.dumps(segs, ensure_ascii=False, indent=2),
-                                    encoding="utf-8")
+                    atomic_write_text(dest, json.dumps(segs, ensure_ascii=False, indent=2))
                 else:
                     _export_segments(segs, dest, args.format)
                 item["outPath"] = str(dest)
@@ -325,6 +330,12 @@ def cmd_apply(args) -> int:
                    "让时间轴以原始文件为准。")
 
     dest = Path(args.output) if args.output else src.with_suffix(".srt")
+    # 输出不能落在输入（或 --base 基准）自己头上：-o 指到同一个文件时会把校正稿
+    # 覆盖成字幕文本，Agent 的原始 JSON 就此消失。
+    protected = [src] + ([Path(args.base)] if args.base else [])
+    if dest.exists() and any(p.exists() and os.path.samefile(dest, p) for p in protected):
+        _log(f"[错误] 输出路径与输入是同一个文件，会覆盖原稿：{dest}")
+        return 2
     _export_segments(segs, dest, args.format)
     if args.json:
         print(json.dumps({"ok": True, "outPath": str(dest), "count": len(segs)},
@@ -436,6 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--persist", action="store_true",
                     help="允许本次执行改写 settings.json（默认用临时副本，"
                          "不影响图形界面的设置）")
+    ap.add_argument("--version", action="store_true",
+                    help="显示版本后退出（由 main 直接处理）")
 
     # 让 --json / --persist 放在子命令**前后皆可**（Agent 两种写法都很自然）。
     # 子命令这份用 SUPPRESS 当默认：没给就不覆盖 namespace，于是顶层那份的值
@@ -481,6 +494,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--version" in argv:
+        # 不用 argparse 自带的 action="version"：它把版本印到 stderr——冻结成无控制台
+        # 的 EXE 且没有重定向时 stderr 是 None，直接 AttributeError。print 到 None 的
+        # stdout 则是无害 no-op（有重定向时照常输出）。
+        from version import __version__
+        if "--json" in argv:
+            print(json.dumps({"ok": True, "version": __version__}, ensure_ascii=False))
+        else:
+            print(f"STTMiniTool {__version__}")
+        return 0
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
