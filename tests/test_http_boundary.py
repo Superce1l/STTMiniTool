@@ -2,19 +2,23 @@
 
 WebViewServer 用 __new__ 装配、backend 换成桩：这里只验证「线上」行为——
 Host/Origin 校验、目录穿越、残缺/超限上传、坏 JSON、Range 语义、异常兜底与
-keep-alive 连接处理。业务语义见 test_queue_backend / test_transcribe_orchestration。
+keep-alive 连接处理、/api/shutdown 的响应与收尾顺序。
+业务语义见 test_queue_backend / test_transcribe_orchestration。
 """
 import glob
 import http.client
 import json
+import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))       # common（单跑时）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # 项目根
@@ -405,6 +409,128 @@ class TestRange(_ServerCase):
         for rng in ("bytes=abc", "bytes=", "bytes=-", "bytes=-5-", "chunk=1-2"):
             st, _h, body = self._get(rng)
             self.assertEqual((st, body), (200, self.DATA), rng)
+
+
+class TestShutdown(unittest.TestCase):
+    """/api/shutdown：OK 要完整送达；收尾顺序固定（队列 → HTTP → 回调）；
+    登记的回调（app_webview 清 instance.json）一定被调用。
+
+    收尾最后一步是真的 os._exit，会把测试进程一起带走——线程内一律换成记录器；
+    真退出另起子进程验证。
+    """
+
+    def setUp(self):
+        self.be = StubBackend()
+        self.be.close_queue = lambda: self.be.calls.append(("close_queue",))
+        srv = ws.WebViewServer.__new__(ws.WebViewServer)
+        srv.host, srv.hub, srv.backend = "127.0.0.1", ws._EventHub(), self.be
+        srv._httpd = srv._thread = None
+        srv._want_port = srv.port = 0
+        srv.start()
+        self.srv = srv
+
+    def tearDown(self):
+        self.srv.stop()
+
+    def _send(self, body=b"{}"):
+        # Connection: close = urllib／curl 这类客户端的默认写法：响应一读完
+        # handler 就关连接。旧实现请求体没读完，这一关在 Windows 上是 RST，
+        # 响应被截成「只有头」（IncompleteRead）。
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=10)
+        try:
+            ctype = "application/json" if body else None
+            conn.request("POST", "/api/shutdown", body=body,
+                         headers={"Content-Type": ctype} if ctype else {})
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def _shutdown_with_fake_exit(self):
+        """发 shutdown，等收尾线程跑完（os._exit 已被换成记录器）。"""
+        calls = []
+        with mock.patch.object(os, "_exit", side_effect=calls.append):
+            sent = self._send()
+            deadline = time.monotonic() + 5
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(calls, [0], "收尾必须走到 os._exit(0)")
+        return sent
+
+    def test_ok_response_is_delivered_and_connection_closes(self):
+        st, h, body = self._shutdown_with_fake_exit()
+        self.assertEqual((st, body), (200, b'{"ok": true}'))
+        self.assertEqual(h.get("connection"), "close")
+        self.assertEqual(h.get("content-length"), str(len(body)))
+
+    def test_teardown_order_is_queue_then_http_then_callback(self):
+        seen = []
+        self.srv.set_shutdown_callback(
+            lambda: seen.append(("callback", self.srv._httpd is None)))
+        self._shutdown_with_fake_exit()
+        self.assertEqual(self.be.calls, [("close_queue",)])
+        self.assertEqual(seen, [("callback", True)])    # 回调时端口已经释放
+
+    def test_exits_even_without_callback(self):
+        self._shutdown_with_fake_exit()
+        self.assertIsNone(self.srv._httpd)
+
+    def test_failing_callback_does_not_block_exit(self):
+        def boom():
+            raise RuntimeError("clear_state exploded")
+        self.srv.set_shutdown_callback(boom)
+        self._shutdown_with_fake_exit()
+
+    def test_real_exit_is_zero_and_response_survives_it(self):
+        """子进程里走真实 os._exit：响应在读到进程退出码之前读完，回调落过盘。"""
+        child = r'''
+import sys, threading, types
+sys.path.insert(0, sys.argv[1])                  # 项目根
+import webview_server as ws
+srv = ws.WebViewServer.__new__(ws.WebViewServer)
+srv.host, srv.hub, srv.backend = "127.0.0.1", ws._EventHub(), types.SimpleNamespace(
+    close_queue=lambda: None)
+srv._httpd = srv._thread = None
+srv._want_port = srv.port = 0
+port = srv.start()
+def cb():
+    open(sys.argv[2], "w", encoding="utf-8").write("httpd_stopped=%s" % (srv._httpd is None))
+srv.set_shutdown_callback(cb)
+open(sys.argv[3], "w").write(str(port))
+threading.Event().wait()
+'''
+        root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory(prefix="stt_shutdown_") as d:
+            marker, portfile = Path(d) / "marker", Path(d) / "port"
+            env = dict(os.environ, STTMINITOOL_BASE_DIR=str(Path(d) / "base"),
+                       STTMINITOOL_STATE_DIR=str(Path(d) / "state"))
+            p = subprocess.Popen([sys.executable, "-c", child, root, str(marker), str(portfile)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    text = portfile.read_text().strip() if portfile.exists() else ""
+                    if text.isdigit():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(text.isdigit(), "子进程 60 秒内没起来")
+                conn = http.client.HTTPConnection("127.0.0.1", int(text), timeout=10)
+                try:
+                    conn.request("POST", "/api/shutdown", body=b"{}",
+                                 headers={"Content-Type": "application/json",
+                                          "Connection": "close"})
+                    r = conn.getresponse()
+                    status, body = r.status, r.read()
+                finally:
+                    conn.close()
+                _out, err = p.communicate(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate()
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual((status, body), (200, b'{"ok": true}'))
+            self.assertEqual(marker.read_text(encoding="utf-8"), "httpd_stopped=True")
 
 
 class TestEventHub(unittest.TestCase):

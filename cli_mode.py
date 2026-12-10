@@ -220,6 +220,14 @@ def _export_segments(segs: list[dict], dest: Path, fmt: str) -> Path:
 
 
 def cmd_transcribe(args) -> int:
+    # 先查输入再加载模型：全部输入都不存在时，加载要几十秒（首次还会下载几个
+    # GB 的模型），换来的只是一句「找不到文件」——这是参数错误，直接回 2。
+    # 部分存在时照旧加载，缺的那几个逐个报错、退出码 1（能转的都转出来）。
+    missing = [Path(raw) for raw in args.audio if not Path(raw).exists()]
+    if len(missing) == len(args.audio):
+        for p in missing:
+            _log(f"[错误] 找不到文件：{p}")
+        return 2
     be, _core = _make_backend(args)
     with _stdout_to_stderr() as out:
         _load(be)

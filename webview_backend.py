@@ -40,6 +40,50 @@ def _truthy(v) -> bool:
         return v == 1
     return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
 
+
+# platform.processor() 的原样（「Intel64 Family 6 Model 165 Stepping 5, GenuineIntel」）：
+# 拿到这种串等于没拿到名称
+_CPU_RAW_ID_RE = re.compile(r"Family \d+ Model \d+")
+
+
+def _tidy_cpu_name(raw: str) -> str:
+    """CPU 名称整理成任务管理器那样：「Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz」
+    →「Intel Core i7-10700 @ 2.90GHz」。去掉注册商标记与 @ 前的 CPU，压缩空白。"""
+    name = re.sub(r"\((?:R|TM|C)\)", "", raw, flags=re.IGNORECASE)
+    for mark in ("®", "™"):                  # 新一些的固件用 Unicode 形式写商标
+        name = name.replace(mark, "")
+    name = re.sub(r"\s+CPU(?=\s*@)", "", name)
+    return " ".join(name.split())
+
+
+def _registry_cpu_name() -> str:
+    """Windows 注册表里的处理器名称串（系统「关于」页显示的那个）；读不到回空串。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            return str(winreg.QueryValueEx(k, "ProcessorNameString")[0] or "").strip()
+    except OSError:
+        return ""
+
+
+def _cpu_model_name(probe_desc: str | None = None, registry: str | None = None) -> str:
+    """给人看的 CPU 名称，如「Intel Core i7-10700 @ 2.90GHz」。
+
+    platform.processor() 在 Windows 上给的是 PROCESSOR_IDENTIFIER（「Intel64
+    Family 6 Model 165 Stepping 5, GenuineIntel」）——那是给程序区分架构用的，
+    不该出现在模型页上。依次取：注册表里的名称 → probe_desc（CrispASR
+    diagnostics 的 CPU 行）→ platform.processor()。registry 仅供测试注入。
+    """
+    import platform
+    raw = _registry_cpu_name() if registry is None else registry
+    if not raw or _CPU_RAW_ID_RE.search(raw):
+        raw = (probe_desc or "").strip() or platform.processor()
+    return _tidy_cpu_name(raw) or "CPU"
+
+
 # ── 模型目录（拆分为 model_catalog.py；此处兼容再导出全部符号）────────
 # tests/ 与 cli_mode 仍从 webview_backend 导入 _MODEL_CATALOG 等。
 from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _WHISPER_SIZES,
@@ -1164,16 +1208,30 @@ class WebBackend(TranscribeService):
                             f"（约 {meta['size_mb']} MB）并热切换。")}
 
     def list_devices(self) -> dict:
-        import platform
-        devices = [{"kind": "cpu", "name": platform.processor() or "CPU", "note": "使用中"}]
-        diag = {"level": None, "text": ""}
-
         vk, source = self._probe_gpu_devices()
+        gpus = (vk.get("devices") if vk else []) or []
+        # 「使用中」跟着实际加载的核心走：CrispASR 核心跑在 GPU 上（引擎的
+        # -dev N 就是 diagnostics 清单里的 [N]），OpenVINO 核心跑在 CPU 上。
+        # 旧实现把 CPU 一律写死成「使用中」——明明在用 GPU，模型页却显示
+        # CPU 在干活；清单里没有对应的 GPU（核心退回 CPU 推理）时仍算 CPU。
+        want = 0
+        on_gpu = False
+        if getattr(self, "_active_backend", "openvino") == "crispasr":
+            want = self._vk_device_id(self._settings_raw())
+            on_gpu = any(d.get("id") == want for d in gpus)
+        cpu_desc = next((d.get("name") for d in (vk or {}).get("all_devices", [])
+                         if d.get("is_cpu")), None)
+        devices = [{"kind": "cpu", "name": _cpu_model_name(cpu_desc),
+                    "note": "" if on_gpu else "使用中"}]
+        for d in gpus:
+            gb = d.get("vram_free", 0) / (1024 ** 3)
+            vram = f"{gb:.1f} GB 可用" if gb else ""
+            in_use = on_gpu and d.get("id") == want
+            devices.append({"kind": "gpu", "name": d.get("name", "GPU"),
+                            "note": " · ".join(p for p in (("使用中" if in_use else ""), vram) if p)})
+
+        diag = {"level": None, "text": ""}
         try:
-            for d in (vk.get("devices") if vk else []) or []:
-                gb = d.get("vram_free", 0) / (1024 ** 3)
-                devices.append({"kind": "gpu", "name": d.get("name", "GPU"),
-                                "note": f"{gb:.1f} GB 可用" if gb else ""})
             if source is None:
                 # 没有可用的检测器（crispasr 未就位）
                 diag = {"level": "info",

@@ -231,14 +231,15 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 常用选项：`-l Chinese`（指定语言）、`--profile zh|ja|whisper`（依用途换模型，
 **只影响这次执行**）、`--hint "人名、术语"`、`--diarize [--speakers N]`、
 `-o out.srt -f srt|txt|json|ass|vtt`（ass 有字级数据时自动带 `\k` 卡拉OK）。
-退出码 `0` 成功／`1` 转录失败／`2` 参数错误。
+退出码 `0` 成功／`1` 转录失败／`2` 参数错误。输入文件**全部不存在**时直接回 `2`，
+不建后端、不加载模型；部分不存在时其余照常转录，回 `1`。
 
 ---
 
 ## 版本历史
 
-- **v2.5.1（当前）**：全量代码审查修复 + 界面字体随程序内置（详见
-  [发行说明](docs/release-notes-v2.5.1.md)）——
+- **v2.5.1（当前）**：全量代码审查修复 + 界面字体随程序内置 + 实机测试后的修复
+  （详见 [发行说明](docs/release-notes-v2.5.1.md)）——
   - 🔒 **下载**：未下完的只落 `.part`，长度与哈希都通过才成为正式文件（残档不再被
     当成「已下载」）；证书验证失败时**没有哈希保护的下载不再自动降级**——设置页
     新增「允许证书不受信任时继续下载」（默认关）；
@@ -250,12 +251,18 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
     暂停不再空转占满一个核；
   - 🎙️ **录音**：授权弹窗期间连点不再开两路麦克风；「停止后立刻再按开始」不再丢
     收尾段；队列暂停时面板保持可见（有「继续」入口）；实时存档写失败时开关拨回；
+    没有麦克风／被占用／设备被拔时提示改为中文说明，不再夹英文原文；
+  - 🖥️ **实机测试后的修复**：模型页设备行显示 CPU 真实名称，「使用中」标在实际
+    使用的核心上（用 GPU 核心时不再显示 CPU 在干活）；浏览器窗口模式关窗
+    （`/api/shutdown`）清掉状态文件、OK 响应不再被截断；独立启动的调试服务器退出后
+    不再留下孤儿 `crispasr.exe`；CLI `transcribe` 输入全不存在时不再白等一次模型
+    加载；证书开关对读屏软件有名称；
   - 🔤 **字体随程序内置**：不再每次启动连 `fonts.googleapis.com`——被墙／断网时
     首屏秒开、离线可用（SIL OFL 1.1，许可文本随附）；
   - 🐍 **发行版真正进入 UTF-8 模式**：`--python-option "X utf8"`（此前运行时钩子
     设环境变量的时机太晚，发行版一直没生效）；关窗硬退出不再被「没有标准流」
     挡住；
-  - 🧪 **测试与 CI**：205 → 313 例，测试不再写进真实运行目录；CI 最小权限、
+  - 🧪 **测试与 CI**：205 → 336 例，测试不再写进真实运行目录；CI 最小权限、
     ruff／mypy 钉版本、补跑此前被静默跳过的 VAD 用例；`kaldi_native_fbank` 补进
     依赖清单。
 - **v2.5.0**：新引擎模型 **Cohere Transcribe 2 系列** + 全精度档——
@@ -505,7 +512,7 @@ slicing.py              # 长音频切片纯函数层（切片计划/合并去�
 model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；CLI --profile 同源）
 transcription_service.py# 转录编排 mixin（WebBackend 继承：单片/切片/ffmpeg 就绪）
 transcription_queue.py  # 转录队列（单 worker FIFO；暂停/恢复、进度、结果；事件经 SSE 推送）
-tests/                  # 单元测试 313 例（unittest；python -m unittest discover -s tests）
+tests/                  # 单元测试 336 例（unittest；python -m unittest discover -s tests）
 fa_aligner.py           # ForcedAligner 字级时间轴（OpenVINO 卡拉OK逐字用，调 chatllm main.exe）
 diarize.py              # 说话者分离引擎（外部 ONNX，不依赖 torch）
 audio_io.py             # 音频读取（16k mono，零 librosa/numba）
@@ -540,7 +547,7 @@ pip install -r requirements.txt        # 或 requirements-lock.txt（精确锁�
 python app_webview.py          # 启动 WebView 界面
 ```
 
-运行测试（313 例，无需模型即可跑绝大部分）：
+运行测试（336 例，无需模型即可跑绝大部分）：
 
 ```bash
 python -m unittest discover -s tests

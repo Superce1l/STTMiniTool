@@ -75,8 +75,8 @@ class TestApplyMerge(unittest.TestCase):
 
 
 class TestCliEntry(unittest.TestCase):
-    """main() 的小契约：--version、apply 的自覆盖保护、临时设置目录的清理登记。
-    都不加载模型、不碰 GUI 的设置文件。"""
+    """main() 的小契约：--version、apply 的自覆盖保护、临时设置目录的清理登记、
+    transcribe 的输入先查后加载。都不加载模型、不碰 GUI 的设置文件。"""
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="stt_cli_"))
@@ -150,6 +150,40 @@ class TestCliEntry(unittest.TestCase):
         fn(*args)                                     # atexit 到期会做的同一件事
         self.assertFalse(tmp.parent.exists())
         self.assertTrue(real.exists())                # 真实设置文件没被动
+
+    # ── transcribe：输入先查后加载 ────────────────────────────────────
+    def _transcribe(self, argv):
+        """跑 transcribe；后端构造与模型加载换成桩。返回 (rc, out, err, 桩们)。"""
+        be = mock.Mock()
+        be.transcribe.return_value = {"segments": [], "srtPath": "out.srt"}
+        with mock.patch.object(cli_mode, "_make_backend", return_value=(be, None)) as make, \
+                mock.patch.object(cli_mode, "_load") as load:
+            rc, out, err = self._run(argv)
+        return rc, out, err, be, make, load
+
+    def test_transcribe_missing_inputs_is_usage_error_without_loading_model(self):
+        """回归：旧实现先把模型加载完（几十秒，首次还会下载）才逐个报找不到文件。"""
+        gone = self.dir / "nope.wav"
+        for extra in ([], ["--json"]):
+            rc, out, err, _be, make, load = self._transcribe(
+                ["transcribe", *extra, str(gone)])
+            self.assertEqual((rc, out), (2, ""), extra)  # 参数错误：stdout 不给 JSON
+            make.assert_not_called()                    # 连后端都不建
+            load.assert_not_called()
+            self.assertIn(f"找不到文件：{gone}", err)
+
+    def test_transcribe_partially_missing_still_transcribes_the_rest(self):
+        have, gone = self.dir / "have.wav", self.dir / "gone.wav"
+        have.write_bytes(b"RIFF")
+        rc, out, _err, be, make, load = self._transcribe(
+            ["transcribe", "--json", str(have), str(gone)])
+        self.assertEqual(rc, 1)                         # 有失败的 → 仍是转录失败
+        make.assert_called_once()
+        load.assert_called_once()
+        self.assertEqual(be.transcribe.call_count, 1)   # 在的那一个照常转了
+        results = json.loads(out)["results"]
+        self.assertEqual([r["ok"] for r in results], [True, False])
+        self.assertEqual(results[1]["error"], "找不到文件")
 
 
 if __name__ == "__main__":

@@ -301,7 +301,7 @@
           <div class="row"><div class="label"><div class="t" data-i18n="set.mirror">HuggingFace 镜像站</div><div class="d" data-i18n="set.mirrorDesc">下载模型较慢时可改用镜像</div></div>
             <input class="input mono" id="set-mirror" placeholder="hf-mirror.com" style="width:200px;max-width:100%"></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.tlsInsecure">允许证书不受信任时继续下载</div><div class="d" data-i18n="set.tlsInsecureDesc">仅在公司代理、杀毒软件替换证书等导致下载失败时开启。开启后，没有哈希校验的文件不再验证服务器身份；有哈希校验的文件仍会核对。</div></div>
-            <label class="switch"><input type="checkbox" id="set-tls-insecure"><span class="track"></span></label></div>
+            <label class="switch"><input type="checkbox" id="set-tls-insecure" data-i18n-title="set.tlsInsecure" title="允许证书不受信任时继续下载"><span class="track"></span></label></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.ffmpeg">FFmpeg 路径</div><div class="d" data-i18n="set.ffmpegDesc">处理视频音轨所需（留空则需要时自动下载）</div></div>
             <div class="with-browse"><input class="input mono" id="set-ffmpeg" data-i18n-ph="set.ffmpegPh" placeholder="（留空＝自动检测／需要时下载）" style="width:240px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-ffmpeg-browse" data-i18n="common.browse">浏览…</button><span class="chip chip-muted" id="ff-detected" hidden data-i18n="set.detected">已检测</span></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.theme">外观主题</div></div>

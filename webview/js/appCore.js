@@ -2230,6 +2230,21 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   // 被后一次整体覆盖，前一路的麦克风再也关不掉。
   let recStarting = false;
 
+  // getUserMedia 失败 → 一句人话。err.name 是标准错误名；err.message 是浏览器的
+  // 英文原文（「Requested device not found」），只在不认识错误名时才附上。
+  // denied：展开页内的权限指引；reselect：选定的设备已不在，提醒重选。
+  const MIC_BUSY = { key: "record.micBusy", zh: "麦克风无法读取：可能正被其他程序占用。关掉正在使用麦克风的程序后再试。" };
+  const MIC_GONE = { key: "record.micGone", zh: "选定的麦克风已不可用。请重新选择录音输入设备。", reselect: true };
+  const MIC_FAIL = {
+    NotAllowedError: { key: "record.denied", zh: "麦克风权限被拒。", denied: true },
+    SecurityError: { key: "record.denied", zh: "麦克风权限被拒。", denied: true },
+    NotFoundError: { key: "record.noMic", zh: "未检测到可用的麦克风。请接入或启用麦克风后再试。", reselect: true },
+    NotReadableError: MIC_BUSY,
+    TrackStartError: MIC_BUSY,
+    OverconstrainedError: MIC_GONE,
+    AbortError: { key: "record.micAbort", zh: "无法启动麦克风：被系统中断，请重试。" },
+  };
+
   async function startRec() {
     if (state.REC.on || recStarting) return;
     if (!recSupported()) { recNote(T("record.noApi", "此环境不支持录音 API。"), true); return; }
@@ -2242,11 +2257,17 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
       try {
         state.REC.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
       } catch (err) {
-        // 被拒 / 无设备 → 页核显示权限指引，不只丢一行错误
-        const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
-        recNote((denied ? T("record.denied", "麦克风权限被拒。") : T("record.micFail", "无法取得麦克风：")) + (err.message || err), true);
-        refreshMicPerm();
-        if (denied && $("#rec-perm-help")) $("#rec-perm-help").hidden = false;
+        // 被拒 / 无设备 / 被占用 → 各给一句人话并展开权限指引，不只丢一行错误
+        const name = (err && err.name) || "";
+        let hint = MIC_FAIL[name];
+        if (name === "NotFoundError" && micId) hint = MIC_GONE;   // 指定的那一只已拔掉
+        if (hint) recNote(T(hint.key, hint.zh), true);
+        else recNote(T("record.micFail", "无法取得麦克风：") + ((err && err.message) || err), true);   // 不认识的错误名：留原文便于排查
+        // refreshMicPerm 是异步的（要等 permissions.query）：被拒时的页内权限指引
+        // 必须等它落定后再展开——否则会被它晚一步的 hidden = true 盖掉。
+        const help = $("#rec-perm-help");
+        refreshMicPerm().finally(() => { if (hint && hint.denied && help) help.hidden = false; });
+        if (hint && hint.reselect) enumerateMics();    // 设备已不在：重列，别让下拉里留着失效的选项
         return;
       }
       enumerateMics();    // 授权后重新列举 → 取得真实设备名称

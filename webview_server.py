@@ -379,6 +379,7 @@ class WebViewServer:
         self._thread: threading.Thread | None = None
         self._want_port = port
         self.port = port
+        self._on_shutdown = None        # set_shutdown_callback 登记；见 shutdown_now
 
     def start(self):
         if self._httpd:
@@ -639,30 +640,36 @@ class WebViewServer:
                     except OSError:
                         return             # 客户端已断开（多半是它发起的任务刚被取消）
 
-            # ── 用户已确认关闭：回个 OK 让前端不等响应失败也无所谓，
-            #    随后停止 server、硬退出进程（app_webview.main 的 finally 兜底）。
+            # ── 用户已确认关闭：回个 OK，随后停队列、停 server、结束进程
+            #    （收尾在 WebViewServer.shutdown_now）。
             def _shutdown(self):
+                # 请求体读完丢掉再回应：带着未读数据关连接，Windows 发的是 RST
+                # 而不是 FIN，客户端连这个 OK 都读不全（实测 IncompleteRead；
+                # 见 _lingering_close）。body 没有内容，不解析。
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                if 0 < n <= _MAX_JSON_BODY_BYTES:
+                    try:
+                        self.rfile.read(n)
+                    except OSError:
+                        pass
+                # 不走 _json：头与体合成一次写出并立刻半关写端——响应在收尾线程
+                # 启动前就已完整交给系统，不赌「进程退出前第二个小包已经发出」。
+                body = json.dumps({"ok": True}).encode("utf-8")
+                head = ("HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json; charset=utf-8\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        "Connection: close\r\n\r\n").encode("latin-1")
+                self.close_connection = True
+                try:
+                    self.wfile.write(head + body)
+                    self.connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass             # 客户端已断开：没有可回应的对象
                 import threading as _t
-
-                def _kill():
-                    try:
-                        self._json({"ok": True})
-                    except Exception:
-                        pass
-                    try:
-                        # 停下队列与引擎；磁盘上的暂存/归档保留，下次启动恢复
-                        # （语义见 WebBackend.close_queue）
-                        server.backend.close_queue()
-                    except Exception:
-                        pass
-                    try:
-                        server.stop()
-                    except Exception:
-                        pass
-                    import os
-                    os._exit(0)
-
-                _t.Thread(target=_kill, daemon=True).start()
+                _t.Thread(target=server.shutdown_now, daemon=True).start()
                 return None
 
             # ── 静态档 ────────────────────────────────────────
@@ -935,10 +942,54 @@ class WebViewServer:
             self._httpd.server_close()
             self._httpd = None
 
+    def set_shutdown_callback(self, cb):
+        """由 app_webview 登记：/api/shutdown 停完队列与 HTTP 后调用 cb()，由它
+        负责收尾并结束进程（app_webview._register_quit：清 instance.json →
+        硬退出）。浏览器窗口（Edge --app）里用户确认关闭走的是这条路，不经过
+        app_webview.main() 的 finally。"""
+        self._on_shutdown = cb
+
+    def shutdown_now(self) -> None:
+        """/api/shutdown 的收尾，顺序与 app_webview.main() 的 finally 一致：
+        停队列与引擎 → 停 HTTP（释放端口）→ 回调（清状态文件、硬退出）。
+
+        没登记回调（独立运行本模块）时自己结束进程。"""
+        import os
+
+        try:
+            # 停下队列与引擎；磁盘上的暂存/归档保留，下次启动恢复
+            # （语义见 WebBackend.close_queue）
+            self.backend.close_queue()
+        except Exception:
+            pass
+        try:
+            self.stop()
+        except Exception:
+            pass
+        cb = getattr(self, "_on_shutdown", None)
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        # 与 app_webview._hard_exit 同样先冲标准流：重定向到文件时 print 是块缓冲，
+        # 直接 os._exit 会把启动横幅之类整段丢掉。
+        for s in (sys.stdout, sys.stderr):
+            try:
+                if s is not None:
+                    s.flush()
+            except Exception:
+                pass
+        os._exit(0)
+
 
 if __name__ == "__main__":
     # 独立启动（除错用）：起 server，打印网址。只有「选择的模型已下载」才自动
     # 加载（与 app_webview 一致：首次/未下载 → 等使用者于模型页按下载，避免硬抓）。
+    # 子程序（crispasr.exe 等）同样绑进 Job：/api/shutdown 直接结束进程，没有 Job
+    # 就没人回收常驻的识别服务，会留下孤儿进程（占内存与显存）。
+    from proc_guard import setup_kill_on_close_job
+    setup_kill_on_close_job()
     srv = WebViewServer(port=8765)
     srv.start()
     if srv.backend.selected_model_present():

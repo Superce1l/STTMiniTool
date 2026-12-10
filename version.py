@@ -16,7 +16,7 @@ __version__ = "2.5.1"
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
 
-# ── 2.5.1 更新汇总（代码审查修复 + 界面字体随程序内置）──────────────────
+# ── 2.5.1 更新汇总（代码审查修复 + 字体内置 + 实机测试修复）─────────────
 #   下载：未下完的内容只落 .part，长度与哈希都通过才原子替换成正式文件。旧实现
 #         直接往正式路径写——连接被重置／进程被杀时残档留在正式路径，各入口
 #         只看「存在」就当成已下载，既不再续传也不再校验（实测 0 字节残留也
@@ -92,15 +92,35 @@ WEBVIEW_VERSION = __version__
 #         现取——不可达时首屏要等到请求超时才画出来，离线也用不了。CJK 保留
 #         切片，首屏只加载用到的；font-display 由 swap 改 block。发行包 +约
 #         4.7 MB。
+#   设备：模型页 CPU 行显示真实名称（注册表 ProcessorNameString，如「Intel
+#         Core i7-10700 @ 2.90GHz」）——旧实现取 platform.processor()，显示成
+#         「Intel64 Family 6 Model 165 Stepping 5, GenuineIntel」。「使用中」
+#         跟着实际加载的核心走：CrispASR 核心标在它跑的那块 GPU 上，OpenVINO
+#         核心才标 CPU（旧实现写死在 CPU 行）。
+#   录音：没有麦克风／被占用／选定的设备被拔／被系统中断，各给一句中文说明
+#         （旧实现一律「无法取得麦克风：」+ 浏览器英文原文）；只有不认识的错误
+#         名才附原文；被拒时页内权限指引等异步的权限状态刷新落定后再展开
+#         （此前会被它晚一步的 hidden=true 盖掉）。
+#   关窗：/api/shutdown（浏览器窗口模式）现在也清 instance.json——旧实现只
+#         有 main() 的 finally 清，这条路留下陈旧的 pid／URL；两条退出路径共用
+#         同一份收尾（_register_quit）。OK 响应读完请求体、头体一次写出并半关
+#         （旧实现带未读数据关连接 → RST，客户端只读到半截）。独立启动的
+#         webview_server 也绑 kill-on-close Job（此前经这条路退出后，常驻的
+#         crispasr.exe 成孤儿进程）；shutdown_now 硬退出前冲标准流。
+#   CLI：transcribe 的输入全部不存在时直接回 2（参数错误），不建后端、不加
+#         载模型（旧实现等模型加载完才逐个报「找不到文件」）。
+#   无障碍：「允许证书不受信任时继续下载」开关补无障碍名称（此前读屏软件
+#         读不到它的名字）。
 #   依赖：kaldi_native_fbank 补进 requirements（说话者分离的 fbank 前处理，
 #         此前两份清单都没声明，按清单装出的环境开分离时 ImportError）；lock
 #         补 proxy-tools／bottle。CI：最小权限、并发取消、ruff／mypy 钉版本、
 #         可选预取 VAD 模型（相关用例此前在 CI 里静默 skip，从没真正跑过）。
-#   测试：205 → 313 例（1 例因本机卷未启用 8.3 短名而 skip）；测试经
+#   测试：205 → 336 例（1 例因本机卷未启用 8.3 短名而 skip）；测试经
 #         STTMINITOOL_BASE_DIR／STATE_DIR 隔离到临时目录，不再写进真实运行
 #         目录（logs/、queue-spool/、settings.json）；前端行为由无头 Edge 断言
-#         覆盖（45 项）。未实测：真机 UI 冒烟、PyInstaller 打包
-#         （--python-option "X utf8" 与字体内置在冻结版里的路径未经实机验证）。
+#         覆盖（45 项，另有 36 项针对实机修复）。实机：源码版与冻结版（onedir、
+#         onefile）的启动／加载／转录／关窗均已实测，范围见
+#         docs/release-notes-v2.5.1.md；未实测覆盖安装升级、真实麦克风设备。
 
 # ── 2.5.0 更新汇总（新引擎模型：Cohere Transcribe 2 系列 + 对齐器/ASR 全精度档）──
 #   模型：新增 Cohere Transcribe 2（2.15B）与 Transcribe 2 Nano（0.45B）共 6 个

@@ -558,6 +558,7 @@ def main():
                               url=srv.url, version=_ver)
     except Exception:
         pass
+    quit_now = _register_quit(srv, guard, is_first)
     # 窗口外观：读持久化外观偏好决定初始标题栏深浅；注册回调，让 UI 切换主题时
     # 窗口标题栏实时跟着深/浅。
     global _initial_theme
@@ -607,12 +608,27 @@ def main():
         try:
             srv.stop()
         finally:
-            try:
-                if is_first and guard is not None:
-                    guard.clear_state()     # 清掉 instance.json，别留陈旧 URL
-            except Exception:
-                pass
-            _hard_exit(0)
+            quit_now()
+
+
+def _register_quit(srv, guard, is_first: bool):
+    """两条退出路径挂同一份收尾，并返回它供 main() 的 finally 直接调用。
+
+    ① 原生窗口关闭 → main() 的 finally；② 浏览器窗口（Edge --app）里用户确认
+    关闭 → 前端 POST /api/shutdown → server 停完队列与 HTTP 后调用这里登记的
+    回调。②不经过 main()：此前这条路上没人清 instance.json，磁盘上留着陈旧
+    的 pid／URL。
+    """
+    def _quit():
+        try:
+            if is_first and guard is not None:
+                guard.clear_state()     # 清掉 instance.json，别留陈旧 URL
+        except Exception:
+            pass
+        _hard_exit(0)
+
+    srv.set_shutdown_callback(_quit)
+    return _quit
 
 
 def _hard_exit(code: int = 0) -> None:
