@@ -1,4 +1,4 @@
-# Qwen3 ASR MiniTool - 运行环境依赖
+# STTMiniTool - 运行环境依赖
 # 安装：pip install -r requirements.txt
 
 # WebView 版界面：原生 WebView2 窗口（系统 runtime，不打包 Chromium）。
