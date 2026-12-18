@@ -185,6 +185,16 @@ class TestCliEntry(unittest.TestCase):
         self.assertEqual([r["ok"] for r in results], [True, False])
         self.assertEqual(results[1]["error"], "找不到文件")
 
+    def test_whisper_profile_is_gone(self):
+        """OpenAI Whisper 系列已移除：--profile 只剩 zh|ja，whisper 直接判参数错误。"""
+        ap = cli_mode.build_parser()
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            ap.parse_args(["transcribe", "a.wav", "--profile", "whisper"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIsNone(cli_mode._profile_pick(mock.Mock(), "whisper", hw={}))
+        for key in ("zh", "ja"):
+            self.assertIsNotNone(cli_mode._profile_pick(mock.Mock(), key, hw={}))
+
 
 if __name__ == "__main__":
     unittest.main()

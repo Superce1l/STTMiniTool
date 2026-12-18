@@ -211,7 +211,7 @@
         </div>
         <div class="banner banner-info rec-latency" id="rec-latency" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          <div data-rec-latency-text>当前模型实时出字延迟约 2-3 秒/段（模型加载开销为主）；追求即时出字可换 Whisper Base 或切换 CPU (OpenVINO) 核心</div>
+          <div data-rec-latency-text>当前模型实时出字延迟约 0.3-0.8 秒/段（常驻识别，模型只加载一次）；追求更快可切换 CPU (OpenVINO) 核心</div>
           <button class="banner-x" id="rec-latency-close" type="button" aria-label="移除" data-i18n-title="common.remove">×</button>
         </div>
         <div class="hint-head">
@@ -289,7 +289,7 @@
             <select class="select" id="set-scale"><option value="80">80%</option><option value="90">90%</option><option value="100" selected>100%</option><option value="110">110%</option><option value="125">125%</option><option value="150">150%</option></select></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.format">输出格式</div><div class="d" data-i18n="set.formatDesc">全局默认，影响单文件输出</div></div>
             <div class="seg" id="set-format"><button class="on" data-v="srt" data-i18n="set.fmtSrt">SRT 字幕</button><button data-v="txt" data-i18n="set.fmtTxt">纯文本</button></div></div>
-          <div class="row"><div class="label"><div class="t" data-i18n="set.modelDir">模型下载位置</div><div class="d" data-i18n="set.modelDirDesc">Qwen / Whisper 模型的存储目录；留空＝程序目录下的 ov_models（重启后生效）</div></div>
+          <div class="row"><div class="label"><div class="t" data-i18n="set.modelDir">模型下载位置</div><div class="d" data-i18n="set.modelDirDesc">Qwen / Cohere / FireRedASR2 模型的存储目录；留空＝程序目录下的 ov_models（重启后生效）</div></div>
             <div class="with-browse"><input class="input mono" id="set-model-dir" data-i18n-ph="set.modelDirPh" placeholder="（留空＝默认位置）" style="width:260px;max-width:100%"><button class="btn btn-ghost btn-sm" id="btn-model-dir-browse" data-i18n="common.browse">浏览…</button></div></div>
           <div class="row"><div class="label"><div class="t" data-i18n="set.faQuant">时间轴对齐精度</div><div class="d" data-i18n="set.faQuantDesc">卡拉OK逐字对齐模型（Qwen3-ForcedAligner-0.6B）的量化档，仅 CrispASR 核心；切换后需重新「下载并加载模型」</div></div>
             <select class="select" id="set-fa-quant" style="min-width:200px">

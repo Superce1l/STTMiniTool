@@ -40,7 +40,6 @@ class TestSha256Manifest(unittest.TestCase):
             f"{D._DIAR_BASE}/embedding_model.onnx",
             "https://huggingface.co/dseditor/Qwen3-ASR-0.6B-INT8_ASYM-OpenVINO/resolve/main/decoder_model.bin",
             "https://huggingface.co/Echo9Zulu/Qwen3-ASR-0.6B-INT8_ASYM-OpenVINO/resolve/main/decoder_model.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
             f"{D._ALIGNER_GGUF_BASE}/qwen3-forced-aligner-0.6b-q5_0.gguf",
             f"{D._ALIGNER_GGUF_BASE}/qwen3-forced-aligner-0.6b-f16.gguf",
             f"{D._QWEN3_ASR_GGUF_BASE}/qwen3-asr-1.7b-q8_0.gguf",
@@ -51,6 +50,9 @@ class TestSha256Manifest(unittest.TestCase):
                 f"https://huggingface.co/{D._cohere2_repo(m)}/resolve/main/{D.cohere2_gguf_filename(m, q)}"
                 for m in ("cohere2", "cohere2-nano") for q in ("q4", "q8", "f16")
             ],
+            # FireRedASR2-AED（三量化）＋ FireRedPunc 标点模型
+            *[f"{D._FIRERED_ASR2_GGUF_BASE}/{f}" for f in D._FIRERED_ASR2_GGUF_FILES.values()],
+            *[f"{D._FIRERED_PUNC_BASE}/{f}" for f in D._FIRERED_PUNC_FILES.values()],
         ]
         for u in urls:
             self.assertIn(D._sha_key_for_url(u), D._SHA256_MANIFEST, u)
@@ -413,29 +415,51 @@ class TestDownloadFileHttp(unittest.TestCase):
         D._download_file(self.url, self.dest)
         self.assertEqual(self.dest.read_bytes(), payload)
 
-    def test_whisper_short_circuit_ignores_leftover_part(self):
+    def test_qwen3_short_circuit_ignores_leftover_part(self):
         """下载中断后 quick_check 必须判「未下载」（.part 不算数）。"""
-        fname = D.whisper_ggml_filename("base")
-        d = self.scope / "crispasr"
+        fname = D.qwen3_asr_gguf_filename("q8")
+        d = self.scope / "ov_models"
         d.mkdir()
         (d / (fname + ".part")).write_bytes(b"half")
-        self.assertFalse(D.quick_check_whisper_ggml(d, "base"))
-        self.assertTrue(D.missing_files_whisper_ggml(d, "base"))
+        self.assertFalse(D.quick_check_qwen3_asr_gguf(d, "q8"))
+        self.assertEqual(D.missing_files_qwen3_asr_gguf(d, "q8"), [fname])
 
-    def test_whisper_quick_check_only_accepts_root_file(self):
-        """与 download_whisper_ggml / missing_files_whisper_ggml / 引擎加载同口径：只看根目录。
+    def test_qwen3_quick_check_only_accepts_root_file(self):
+        """与 download / missing_files / 引擎加载同口径：只看模型目录根目录。
 
-        旧实现递归找子目录：模型只在子目录里时这里报「已就绪」，加载时就不下载，
-        随后因根目录没有文件而失败。
+        模型只在子目录里时这里报「已就绪」、加载时就不下载，随后因根目录没有文件
+        而失败（v2.5.1 修过的同类问题，原用例挂在 Whisper 上，改挂到 qwen3）。
         """
-        fname = D.whisper_ggml_filename("base")
-        d = self.scope / "crispasr"
+        fname = D.qwen3_asr_gguf_filename("q8")
+        d = self.scope / "ov_models"
         (d / "models").mkdir(parents=True)
-        (d / "models" / fname).write_bytes(b"\x00" * 200)
-        self.assertFalse(D.quick_check_whisper_ggml(d, "base"))
-        self.assertEqual(D.missing_files_whisper_ggml(d, "base"), [fname])
-        (d / fname).write_bytes(b"\x00" * 200)
-        self.assertTrue(D.quick_check_whisper_ggml(d, "base"))
+        with open(d / "models" / fname, "wb") as f:
+            f.truncate(D._GGUF_MIN_BYTES + 1)              # 稀疏文件，瞬间生成
+        self.assertFalse(D.quick_check_qwen3_asr_gguf(d, "q8"))
+        self.assertEqual(D.missing_files_qwen3_asr_gguf(d, "q8"), [fname])
+        with open(d / fname, "wb") as f:
+            f.truncate(D._GGUF_MIN_BYTES + 1)
+        self.assertTrue(D.quick_check_qwen3_asr_gguf(d, "q8"))
+
+    def test_firered_punc_partial_file_is_not_real(self):
+        """FireRedPunc Q8 只有 108 MB：下到 101 MB 的残档不能被 100 MB 通用下限放行。"""
+        d = self.scope / "ov_models"
+        d.mkdir()
+        p = d / D.firered_punc_filename()
+        with open(p, "wb") as f:
+            f.truncate(101 * 1024 * 1024)                  # 稀疏文件，瞬间生成
+        self.assertFalse(D.quick_check_firered_punc(d))
+        with open(p, "wb") as f:
+            f.truncate(D._FIRERED_PUNC_MIN_BYTES["q8"])
+        self.assertTrue(D.quick_check_firered_punc(d))
+
+    def test_whisper_downloads_are_gone(self):
+        """OpenAI Whisper 系列已移除：下载器不再有其下载/检查入口，哈希清单也不含其键。"""
+        for name in ("download_whisper_ggml", "quick_check_whisper_ggml",
+                     "missing_files_whisper_ggml", "whisper_ggml_filename",
+                     "_WHISPER_SIZES"):
+            self.assertFalse(hasattr(D, name), name)
+        self.assertFalse(any("whisper.cpp" in k for k in D._SHA256_MANIFEST))
 
 
 class TestAlignerLocation(unittest.TestCase):

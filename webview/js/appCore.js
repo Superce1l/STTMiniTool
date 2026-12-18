@@ -124,7 +124,7 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
 
   // ── 录制页实时识别延迟提示 ──────────────────────────────
   // 依据实测（GTX 1660 SUPER / 核心 0.8.54）：CrispASR 逐段 spawn 的固定开销
-  // （设备初始化 + 模型上显存）whisper base ≈0.6s、qwen3 Q8 ≈2.35s；
+  // （设备初始化 + 模型上显存）qwen3 Q8 ≈2.35s；
   // 现在录音期间改用常驻 `--server`（模型只加载一次），单段实测 ≈0.2s，
   // 出字延迟主要剩推理本身。OpenVINO 为进程内推理、无冷启动。
   // 实现见 crisp_engine._CrispServer / transcribe_realtime。
@@ -139,7 +139,8 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     const model = String(s.activeModel || "");
     let key = null;
     if (backend.includes("CRISPASR")) {
-      key = /Base/i.test(model) ? "rec.latencyBase" : "rec.latencyLarge";
+      // FireRedASR2 是自回归解码（约 30ms/字），单段延迟随段长 0.3-1.8 秒，比 qwen3 慢
+      key = /FireRed/i.test(model) ? "rec.latencyCrispFirered" : "rec.latencyCrisp";
     } else if (backend.includes("OpenVINO")) {
       key = "rec.latencyCpu";
     }
@@ -2790,7 +2791,7 @@ export function boot() {
     try { await loadSettings(); }
     catch (e) { console.error("[app] loadSettings failed", e); }
     // 开始页决策：目前选择的模型已就绪 → 直接进「语音转文字」；否则停在「模型」页，
-    // 让使用者先确认硬件＋选择模型（可改 Whisper 等），按「下载并加载」才下载。
+    // 让使用者先确认硬件＋选择模型，按「下载并加载」才下载。
     let ready = false;
     try { ready = !!(await API.getStatus()).selectedReady; } catch (e) {}
     switchView(ready ? "file" : "model");

@@ -9,18 +9,14 @@ from __future__ import annotations
 
 # ── 模型目录：引擎 → 模型 → (backend, settings patch)。──────────────────
 #   引擎即推理核心（两组）：OpenVINO（纯 CPU 的 Qwen）与 CrispASR（GPU 加速，
-#   跑 Whisper GGML 与 Qwen3-ASR GGUF）。settings 键与 app.py 兼容：
+#   跑 Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED GGUF）。settings 键与
+#   app.py 兼容：
 #     openvino → cpu_model_size("0.6B"/"1.7B")
-#     crispasr → crisp_model("whisper"/"qwen3") + whisper_size/qwen 量化键
+#     crispasr → crisp_model("qwen3"/"qwen3-ja"/"cohere2"/"cohere2-nano"/"firered2")
+#                + 各系量化键（crisp_qwen_quant / crisp_cohere_quant / crisp_firered_quant）
 #   每个 entry：(引擎标签, 模型标签, backend, settings patch)
 _ENGINE_OV  = "OpenVINO"
 _ENGINE_CASR = "CrispASR"
-# OpenAI Whisper 模型标签映射（供目录 / _current_selection / 下拉等使用）
-_WHISPER_SIZES = ("base", "small", "medium", "large", "turbo")
-_WHISPER_LABEL_BY_SIZE = {
-    "base": "Whisper Base", "small": "Whisper Small", "medium": "Whisper Medium",
-    "large": "Whisper Large", "turbo": "Whisper Large Turbo",
-}
 _MODEL_CATALOG = [
     (_ENGINE_OV, "Qwen3-ASR-0.6B",      "openvino", {"cpu_model_size": "0.6B"}),
     (_ENGINE_OV, "Qwen3-ASR-1.7B INT8", "openvino", {"cpu_model_size": "1.7B"}),
@@ -38,12 +34,13 @@ _MODEL_CATALOG = [
     (_ENGINE_CASR, "Cohere Transcribe 2 Q4 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "q4"}),
     (_ENGINE_CASR, "Cohere Transcribe 2 Q8 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "q8"}),
     (_ENGINE_CASR, "Cohere Transcribe 2 F16 (CRISPASR)", "crispasr", {"crisp_model": "cohere2", "crisp_cohere_quant": "f16"}),
-    # OpenAI Whisper 官方模型（ggerganov/whisper.cpp GGML）：CrispASR 的 whisper
-    # 后端直接兼容。5 档尺寸覆盖速度／精度需求。
-] + [
-    (_ENGINE_CASR, _WHISPER_LABEL_BY_SIZE[size], "crispasr",
-     {"crisp_model": "whisper", "whisper_size": size})
-    for size in _WHISPER_SIZES
+    # FireRedASR2-AED（crispasr --backend firered-asr，需核心 0.8.58+）：FireRedTeam 开源
+    # 1.1B（Conformer 编码器 + 自回归解码器），普通话／英语／20+ 中文方言与中英混说，
+    # Mandarin CER 3.05%；字级时间轴靠 qwen3 对齐器、标点靠 FireRedPunc（二者随模型
+    # 自动下载）。Q4 轻量／Q8 精确／F16 全精度。
+    (_ENGINE_CASR, "FireRedASR2-AED Q4 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "q4"}),
+    (_ENGINE_CASR, "FireRedASR2-AED Q8 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "q8"}),
+    (_ENGINE_CASR, "FireRedASR2-AED F16 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "f16"}),
 ]
 _QWEN_CASR_QUANT_LABEL = {"q4": "Qwen3-ASR-1.7B Q4 (CRISPASR)",
                           "q8": "Qwen3-ASR-1.7B Q8 (CRISPASR)",
@@ -56,12 +53,9 @@ _COHERE2_QUANT_LABEL = {"q4": "Cohere Transcribe 2 Q4 (CRISPASR)",
 _COHERE2_NANO_QUANT_LABEL = {"q4": "Cohere Transcribe 2 Nano Q4 (CRISPASR)",
                              "q8": "Cohere Transcribe 2 Nano Q8 (CRISPASR)",
                              "f16": "Cohere Transcribe 2 Nano F16 (CRISPASR)"}
-# Whisper 尺寸提示（模型标签 → 提醒文字）
-_WHISPER_MODEL_NOTES = {
-    "Whisper Large Turbo": ("Turbo（large-v3-turbo）：Large 级精度、解码速度快约 8 倍，"
-                            "显存占用约为 Large 的一半，推荐优先。"),
-    "Whisper Large":       "Large-v2：精度最高但速度最慢，适合追求极限准确度的离线场景。",
-}
+_FIRERED2_QUANT_LABEL = {"q4": "FireRedASR2-AED Q4 (CRISPASR)",
+                         "q8": "FireRedASR2-AED Q8 (CRISPASR)",
+                         "f16": "FireRedASR2-AED F16 (CRISPASR)"}
 # Cohere Transcribe 2 提示（模型标签 → 提醒文字）
 _COHERE_MODEL_NOTES = {
     "Cohere Transcribe 2 Nano Q4 (CRISPASR)": "0.45B：14 语＋原生词级时间戳＋自动语言检测，"
@@ -77,8 +71,21 @@ _COHERE_MODEL_NOTES = {
     "Cohere Transcribe 2 F16 (CRISPASR)":     "2.15B：全精度参考档，4.3 GB；"
                                               "需 CrispASR 0.8.57+（加载时自动升级核心）。",
 }
-# 模型标签 → 提醒文字（Whisper 尺寸 + Cohere 提示）
-_MODEL_NOTES = {**_WHISPER_MODEL_NOTES, **_COHERE_MODEL_NOTES}
+# FireRedASR2-AED 提示（模型标签 → 提醒文字）
+_FIRERED_MODEL_NOTES = {
+    "FireRedASR2-AED Q4 (CRISPASR)":  "1.1B：普通话／英语／20+ 中文方言与中英混说"
+                                       "（Mandarin CER 3.05%，官方评测优于 Qwen3-ASR-1.7B），"
+                                       "919 MB 轻量档（上游推荐）；字级时间轴靠对齐器、标点靠 "
+                                       "FireRedPunc（随模型自动下载）；语言选择对它无效；"
+                                       "速度约为 Qwen3-ASR 的一半；"
+                                       "需 CrispASR 0.8.58+（加载时自动升级核心）。",
+    "FireRedASR2-AED Q8 (CRISPASR)":  "1.1B：同上，基本无损推荐档，1.4 GB；"
+                                       "需 CrispASR 0.8.58+（加载时自动升级核心）。",
+    "FireRedASR2-AED F16 (CRISPASR)": "1.1B：同上，全精度参考档，2.3 GB；"
+                                       "需 CrispASR 0.8.58+（加载时自动升级核心）。",
+}
+# 模型标签 → 提醒文字（Cohere + FireRedASR2 提示）
+_MODEL_NOTES = {**_COHERE_MODEL_NOTES, **_FIRERED_MODEL_NOTES}
 
 # 识别语言：crispasr 使用的常用语言清单（OpenVINO 改用 processor 的）
 _COMMON_LANGS = [
@@ -99,7 +106,7 @@ def _sanitize_tag(tag: str) -> str:
     return tag or "model"
 
 # crispasr-Qwen 系列的 crisp_model 值（皆走 --backend qwen3-1.7b、同置 ov_models/、
-# 共享 crisp_qwen_quant，差别只在权重与下载来源）。"whisper" 不在此列。
+# 共享 crisp_qwen_quant，差别只在权重与下载来源）。
 _QWEN_CASR_MODELS = ("qwen3", "qwen3-ja")
 # 各 crispasr-Qwen 模型在下载消息中的中文注记
 _QWEN_CASR_NOTE = {"qwen3-ja": "（日语动漫）"}
@@ -142,3 +149,21 @@ def _cohere2_dl(crisp_model: str):
             lambda d, quant: quick_check_cohere2_gguf(d, m, quant),
             lambda d, quant, progress_cb=None: download_cohere2_gguf(
                 d, m, quant, progress_cb=progress_cb))
+
+
+# FireRedASR2 系的 crisp_model 值（--backend firered-asr，见 downloader）。
+_FIRERED_CASR_MODELS = ("firered2",)
+# 各 crispasr-FireRedASR2 模型在下载消息中的中文注记
+_FIRERED_CASR_NOTE: dict[str, str] = {}
+
+
+def _firered2_dl(crisp_model: str):
+    """返回 FireRedASR2-AED 的 (文件名, 存在检查, 下载) 三个下载器函数。
+
+    downloader 的 FireRedASR2 API 签名本身就是 (model_dir, quant, …)，无需重排；
+    与 _qwen_casr_dl / _cohere2_dl 同一调用写法。
+    """
+    from downloader import (firered_asr2_gguf_filename, quick_check_firered_asr2_gguf,
+                            download_firered_asr2_gguf)
+    return (firered_asr2_gguf_filename, quick_check_firered_asr2_gguf,
+            download_firered_asr2_gguf)

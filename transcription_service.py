@@ -87,7 +87,7 @@ class TranscribeService:
 
             # ── 实时录音分段（/api/transcribe 带 realtime=1）────────────────
             # 录音页每说完一句就切一段上传，旧路径每段 spawn 一次 crispasr.exe
-            # （模型重新上显存：实测 whisper base ≈0.6s、qwen3 Q8 ≈2.35s，占
+            # （模型重新上显存：实测 qwen3 Q8 ≈2.35s，占
             # 出字延迟 ~90%）。引擎支持 transcribe_realtime 时改走常驻
             # `--server`（模型只载一次，单段 ≈0.2s）。
             # 时间轴由前端录音时钟给出、结果只用于逐行显示，故这里不写字幕
@@ -155,7 +155,7 @@ class TranscribeService:
                 out_name = "transcript"
             # 文件名拼接「实际加载」的引擎与模型（非 settings 里记住的选择——
             # 忙碌期间选择可被改而引擎未换，标签必须反映真正跑的引擎）：
-            # 唯一.flac → 唯一 [CrispASR · Whisper Base].flac
+            # 唯一.flac → 唯一 [CrispASR · Qwen3-ASR-1.7B Q8 (CRISPASR)].flac
             # （标签安全化：去路径非法字符、压空白；「.」换「·」——无扩展名文件的
             # out_ref 以「…0.6B]」结尾时，write_transcript 的 ref.stem 与切片路径的
             # with_suffix 会把它当扩展名剥掉，产生残缺文件名）

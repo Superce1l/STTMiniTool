@@ -50,8 +50,8 @@ class TestAutoChunkSecs(_BackendCase):
             self.assertEqual(eng.max_chunk_secs, 10)
 
     def test_crispasr_noop(self):
-        from crisp_engine import CrispWhisperEngine
-        eng = CrispWhisperEngine()
+        from crisp_engine import CrispAsrEngine
+        eng = CrispAsrEngine()
         self.be.engine = eng
         self.be._apply_chunk_secs(True)            # 不应抛错、不应注入属性
         self.assertFalse(hasattr(eng, "max_chunk_secs"))
@@ -137,9 +137,9 @@ class TestStatusModelFields(_BackendCase):
         self.assertFalse(st["selectionDiffers"])     # 加载的就是所选
 
         # 换选择（不加载）→ 待切换；activeModel 不变（跑的仍是旧模型）
-        self.be.set_model("CrispASR", "Whisper Small")
+        self.be.set_model("CrispASR", "Qwen3-ASR-1.7B Q4 (CRISPASR)")
         st = self.be.get_status()
-        self.assertEqual(st["selectedModel"], "CrispASR · Whisper Small")
+        self.assertEqual(st["selectedModel"], "CrispASR · Qwen3-ASR-1.7B Q4 (CRISPASR)")
         self.assertEqual(st["activeModel"], "OpenVINO · Qwen3-ASR-0.6B")
         self.assertTrue(st["selectionDiffers"])
 
@@ -156,6 +156,64 @@ class TestStatusModelFields(_BackendCase):
         self.be.settings.update({"crisp_variant": "cpu"})
         st = self.be.get_status()
         self.assertTrue(st["selectionDiffers"])
+
+
+class TestLegacyWhisperMigration(_BackendCase):
+    """OpenAI Whisper 系列已移除：旧设置里的 Whisper 选择在启动时改选 Qwen3。"""
+
+    def test_whisper_selection_migrates_to_qwen3(self):
+        self.be.settings.update({"backend": "crispasr", "crisp_model": "whisper",
+                                 "whisper_size": "large", "crisp_qwen_quant": "q8"})
+        be = WebBackend()
+        s = be.settings.read()
+        self.assertEqual(s["crisp_model"], "qwen3")
+        self.assertEqual(s["crisp_qwen_quant"], "q8")          # 沿用已有量化
+        self.assertNotIn("whisper_size", s)
+        self.assertEqual(be.get_status()["selectedModel"],
+                         "CrispASR · Qwen3-ASR-1.7B Q8 (CRISPASR)")
+
+    def test_whisper_selection_without_quant_gets_q4(self):
+        self.be.settings.update({"backend": "crispasr", "crisp_model": "whisper",
+                                 "whisper_size": "base"})
+        be = WebBackend()
+        s = be.settings.read()
+        self.assertEqual((s["crisp_model"], s["crisp_qwen_quant"]), ("qwen3", "q4"))
+        self.assertNotIn("whisper_size", s)
+
+    def test_valid_selection_is_untouched(self):
+        self.be.settings.update({"backend": "crispasr", "crisp_model": "cohere2",
+                                 "crisp_cohere_quant": "q4"})
+        be = WebBackend()
+        s = be.settings.read()
+        self.assertEqual(s["crisp_model"], "cohere2")
+        self.assertNotIn("crisp_qwen_quant", s)
+
+    def test_whisper_model_absent_from_catalog(self):
+        from model_catalog import _MODEL_CATALOG
+        labels = [e[1] for e in _MODEL_CATALOG]
+        self.assertFalse([l for l in labels if "Whisper" in l], labels)
+        self.assertEqual(len(_MODEL_CATALOG), 16)
+        cores = {e[0] for e in _MODEL_CATALOG if e[2] == "crispasr"}
+        self.assertEqual(cores, {"CrispASR"})
+        # 没有任何目录项还指向 crisp_model="whisper"
+        self.assertFalse([e for e in _MODEL_CATALOG
+                          if e[3].get("crisp_model") == "whisper"])
+
+    def test_firered_selection_and_identity(self):
+        """FireRedASR2-AED 三档量化：标签、身份识别码与现行模型共用同一套机制。"""
+        from model_catalog import _MODEL_NOTES, _MODEL_CATALOG
+        for q in ("q4", "q8", "f16"):
+            label = f"FireRedASR2-AED {q.upper()} (CRISPASR)"
+            self.assertIn(label, _MODEL_NOTES)
+            self.be.set_model("CrispASR", label)
+            st = self.be.get_status()
+            self.assertEqual(st["selectedModel"], f"CrispASR · {label}")
+            self.assertEqual(self.be._identity_for("crispasr", self.be.settings.read()),
+                             ("crispasr", "firered2", q, self.be._crisp_variant()))
+        self.assertEqual(WebBackend._crisp_model({"crisp_model": "firered2"}), "firered2")
+        # 目录里 FireRed 三项都带 crisp_firered_quant
+        fr = [e for e in _MODEL_CATALOG if e[3].get("crisp_model") == "firered2"]
+        self.assertEqual(sorted(e[3]["crisp_firered_quant"] for e in fr), ["f16", "q4", "q8"])
 
 
 if __name__ == "__main__":

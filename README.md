@@ -1,6 +1,6 @@
 # STTMiniTool（语音识别小工具）
 
-本地语音识别字幕生成工具 —— **数据不离开你的电脑**。以 Qwen3-ASR / Cohere Transcribe / OpenAI Whisper 为核心，
+本地语音识别字幕生成工具 —— **数据不离开你的电脑**。以 Qwen3-ASR / Cohere Transcribe / FireRedASR2 为核心，
 音频、视频、麦克风录音都能转成 SRT 字幕。**WebView 界面**（原生 WebView2 窗口），
 支持纯 CPU（OpenVINO INT8）与 GPU 加速（CrispASR：CUDA / Vulkan，NVIDIA / AMD / Intel）。
 
@@ -8,7 +8,7 @@
 > 的本地改进分支（fork 起点 v2.0.0）。上游的繁体中文界面、批量识别、端点服务等内容在本分支中
 > 已按需移除或替换。本仓库地址：https://github.com/Superce1l/STTMiniTool
 >
-> 当前版本 **v2.5.1** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
+> 当前版本 **v2.5.2** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
 
 ---
 
@@ -116,7 +116,7 @@
 |---|---|---|
 | CrispASR + Qwen3 大模型 | 约 **0.3-0.8 秒** | 录音期间模型常驻、只上显存一次，延迟主要在推理本身 |
 | CrispASR + Cohere Transcribe | 约 **0.3-0.8 秒** | 常驻识别（同上）；不支持流式，按段走 HTTP 请求，实测可用 |
-| CrispASR + Whisper Base | 约 **0.2-0.4 秒** | 常驻后基本只剩推理；长句精度低于大模型 |
+| CrispASR + FireRedASR2-AED | 约 **0.3-1.8 秒** | 常驻识别（同上）；自回归解码约 30ms/字，实测 1 秒段 0.34 秒、5 秒段 1.8 秒（GTX 1660 SUPER） |
 | OpenVINO（CPU） | **无冷启动延迟** | 进程内推理，适合追求即时出字 |
 
 > 若上游核心不支持 `--server`（旧版）或常驻服务起不来，会自动退回「每段启动一次」
@@ -129,7 +129,7 @@
 - **系统自检**：逐核心 × 逐能力列出文件就绪状况（绿＝已备、黄＝启用时自动下载、红＝需处理）；
   「共享组件」另列 FFmpeg 与说话者分离模型（两核心共用）
 - **检测到的设备**：CPU 与各显卡（含显存大小与可用量）
-- **推理引擎二选一**：OpenVINO（纯 CPU，2 种模型）／CrispASR（GPU，16 种模型），选择后进入模型下拉
+- **推理引擎二选一**：OpenVINO（纯 CPU，2 种模型）／CrispASR（GPU，14 种模型），选择后进入模型下拉
 - **选择模型 + 检查明细**：所选模型的就绪状态一目了然——程序检查的模型目录、CrispASR 核心目录、
   缺哪些文件（「明明有模型却说未下载」时的自查依据）
 - **推理加速版本**：检测显卡后推荐 CrispASR 的 CUDA／Vulkan／CPU build，可自行改选（加载时自动下载切换）
@@ -144,7 +144,7 @@
 |--------|------|
 | **界面缩放** | 调整文字与控件大小 |
 | **输出格式** | 全局默认 SRT 字幕／纯文本 |
-| **模型下载位置** | Qwen / Cohere / Whisper 模型的存储目录；留空=程序目录下的ov_models(重启后生效)|
+| **模型下载位置** | Qwen / Cohere / FireRedASR2 模型的存储目录；留空=程序目录下的ov_models(重启后生效)|
 | **HuggingFace 镜像站** | 下载较慢时可改用镜像（如 hf-mirror.com）|
 | **FFmpeg 路径** | 处理视频音轨用；留空＝自动检测／需要时下载 |
 | **时间轴对齐精度** | 卡拉OK逐字对齐模型（Qwen3-ForcedAligner-0.6B）的量化档：Q4／Q5 默认／Q8／F16；切换后重新「下载并加载模型」生效 |
@@ -163,7 +163,7 @@
 
 ### CRISPASR（GPU）— 主力核心
 
-以 [CrispASR](https://github.com/CrispStrobe/CrispASR)（whisper.cpp 家族的多后端 runtime，ggml C++）
+以 [CrispASR](https://github.com/CrispStrobe/CrispASR)（ggml C++ 实现的多后端 runtime）
 加速推理。核心（`crispasr.exe` + dll）**不随包附带**：首次使用 GPU 核心时自动下载上游最新 release
 （Vulkan／CUDA／CPU 由「推理加速版本」决定），版本始终跟得上上游。
 
@@ -178,7 +178,7 @@
 | **Qwen3-ASR-1.7B 日语动漫 Q4 / Q8** | 日语／动漫特化，日文歌词・台词识别明显较佳 |
 | **Cohere Transcribe 2 Q4 / Q8 / F16** | 2.15B 多语大模型：14 语＋自动语言检测＋原生词级时间戳，中英混说佳（详见下文） |
 | **Cohere Transcribe 2 Nano Q4 / Q8 / F16** | 0.45B 轻量版：同架构同能力，284 MB 起步，显存小／机器弱时首选 |
-| **OpenAI Whisper Base / Small / Medium / Large / Large-Turbo** | 官方 Whisper（ggerganov/whisper.cpp GGML），99 语言通用；Turbo 为 Large 级精度、约 8 倍速 |
+| **FireRedASR2-AED Q4 / Q8 / F16** | 1.1B Conformer+CTC：普通话／英语／20+ 中文方言与中英混说，Mandarin CER 3.05%；标点靠 FireRedPunc、时间轴靠对齐器（详见下文） |
 | **qwen3 ForcedAligner GGUF（Q4 / Q5 / Q8 / F16）** | 字级时间轴对齐（卡拉OK逐字、精准字幕）；存于**模型目录** `ov_models/`，与其它模型同层；精度档在设置页「时间轴对齐精度」选择 |
 
 ### Cohere Transcribe 2（`cohere_v2` 后端）
@@ -210,6 +210,44 @@
 Qwen3-ASR 胜在中文断句与「识别提示（hint）」偏置。两者都在 CrispASR 核心上运行，
 可随时热切换对比。
 
+### FireRedASR2-AED（`firered-asr` 后端）
+
+[FireRedTeam](https://huggingface.co/FireRedTeam/FireRedASR2-AED) 开源（Apache-2.0）的
+1.1B 模型（Conformer 编码器 + 自回归解码器，即 FireRedASR2S 的 AED 变体），GGUF 取自
+[`cstr/firered-asr2-aed-GGUF`](https://huggingface.co/cstr/firered-asr2-aed-GGUF)，下载带 SHA256 校验。
+**需 CrispASR 核心 0.8.58+**——核心本来就自动追上游最新 release，联网加载时即自动升级。
+CrispASR 只实现了 AED 这一变体；8B 的 FireRedASR2-LLM 不在其中。
+
+| 量化档 | 大小 | 说明 |
+|--------|------|------|
+| Q4     | ~919 MB            | **推荐**（上游标注最佳体积／精度比，三档实测转写一致） |
+| Q8     | ~1.4 GB            | 高精度 |
+| F16    | ~2.3 GB            | 全精度参考档 |
+
+能力与特性：
+
+- **普通话／英语／20+ 中文方言与中英混说**：Mandarin 四大公开基准平均 CER 3.05%，
+  方言 11.67%（官方评测，优于 Qwen3-ASR-1.7B 的 3.76%／11.85%）；不支持其它语言；
+- **语言选择对它无效**：模型自动处理中英混说，界面里选什么语言都一样；
+- **字级时间轴靠对齐器**：该后端原生不输出 token 时间戳（0.8.58 实测），本工具强制挂
+  Qwen3 ForcedAligner（随模型自动下载，不可关闭），时间轴精度与 Qwen 路径一致；
+- **标点靠 FireRedPunc**：模型输出原生无标点，本工具自动下载 FireRedPunc（约 104 MB，
+  Q8 档）补回「，。？！」；**英文全大写输出自动还原为常规大小写**（上游以大写英文语料训练）；
+- **长音频切片**：模型输入上限 60 秒，本工具显式 `-ck 30 --chunk-overlap 0 --lcs-dedup off`
+  ——切点由核心落在窗尾的安静处，接缝不重复不丢字（默认 3 秒重叠 + LCS 去重会在接缝
+  留下重复短语，0.8.58 实测 63 秒样本多出 35 个重复 token）；
+- **速度**（GTX 1660 SUPER / CUDA）：文件转录约 0.28× 实时（250 秒音频 70 秒），约为
+  Qwen3-ASR-1.7B Q4 同机耗时（33 秒）的两倍——编码器的相对位置注意力有一部分留在
+  CPU 上算。录音实时出字走常驻 server，1 秒段约 0.34 秒、5 秒段约 1.8 秒；
+- **进度按时长估算**：该后端解码期间不输出任何内容（qwen3 每片都会印行），进度条按
+  「已用时 ÷ 估算耗时」推进并封顶 95%；「无输出即挂死」的看门狗对它按时长放宽
+  （否则 10 分钟以上的音频会被误杀）；
+- **无「识别提示」**：CrispASR 的 `--prompt` 只接到 qwen3 等后端，hint 对它无效。
+
+与 Qwen3-ASR 的取舍：FireRedASR2 胜在**中文（尤其方言）识别准确率**、模型小（Q4
+不到 1 GB、显存占用低）；Qwen3-ASR 胜在多语覆盖、速度（约快一倍）、原生标点与
+「识别提示」偏置。
+
 ### Qwen · OpenVINO（纯 CPU）
 
 免显卡、免驱动，纯 CPU 即可执行。**0.6B**（轻量，开箱即用）与 **1.7B INT8 KV-Cache**（更准，按需下载）。
@@ -228,7 +266,7 @@ STTMiniTool.exe transcribe audio.mp3 --json    # 转录 → 干净 JSON
 STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 ```
 
-常用选项：`-l Chinese`（指定语言）、`--profile zh|ja|whisper`（依用途换模型，
+常用选项：`-l Chinese`（指定语言）、`--profile zh|ja`（依用途换模型，
 **只影响这次执行**）、`--hint "人名、术语"`、`--diarize [--speakers N]`、
 `-o out.srt -f srt|txt|json|ass|vtt`（ass 有字级数据时自动带 `\k` 卡拉OK）。
 退出码 `0` 成功／`1` 转录失败／`2` 参数错误。输入文件**全部不存在**时直接回 `2`，
@@ -238,7 +276,19 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 
 ## 版本历史
 
-- **v2.5.1（当前）**：全量代码审查修复 + 界面字体随程序内置 + 实机测试后的修复
+- **v2.5.2（当前）**：新增 FireRedASR2-AED + 移除 OpenAI Whisper 系列
+  （详见 [发行说明](docs/release-notes-v2.5.2.md)）——
+  - 🆕 **FireRedASR2-AED**（CrispASR 核心的新模型，Q4／Q8／F16）：普通话／英语／
+    20+ 中文方言与中英混说，Mandarin CER 3.05%（官方评测优于 Qwen3-ASR-1.7B）；
+    字级时间轴靠对齐器、标点靠 FireRedPunc，二者随模型自动下载；英文全大写输出
+    自动还原大小写；速度约为 Qwen3-ASR 的一半（250 秒音频 70 秒 vs 33 秒）；
+  - 🗑️ **移除 OpenAI Whisper 系列**：停在 Whisper 的设置启动时自动改选
+    Qwen3-ASR-1.7B（量化沿用，没有则 Q4）；CLI `--profile whisper` 去掉；
+  - ⏱️ **长音频不再被看门狗误杀**：FireRedASR2 解码期间不输出任何内容，原先
+    「180 秒无输出即挂死」会终止约 10 分钟以上的转录——上限改为按时长放宽，
+    进度条改按时长估算（740 秒音频实测 197 秒跑完）；
+  - 🧪 341 → 361 例。
+- **v2.5.1**：全量代码审查修复 + 界面字体随程序内置 + 实机测试后的修复
   （详见 [发行说明](docs/release-notes-v2.5.1.md)）——
   - 🔒 **下载**：未下完的只落 `.part`，长度与哈希都通过才成为正式文件（残档不再被
     当成「已下载」）；证书验证失败时**没有哈希保护的下载不再自动降级**——设置页
@@ -501,7 +551,7 @@ webview/                # 前端（HTML / CSS / ESM，i18n：简中 / English，
   css/fonts.css         #   界面字体样式表（由 scripts/fetch_fonts.py 生成，勿手改）
   fonts/                #   内置字体 woff2（Space Grotesk / Noto Sans SC / Space Mono）+ OFL 许可文本
 app.py                  # ASR 引擎层（OpenVINO ASREngine / VAD / 常量），无 GUI
-crisp_engine.py         # CrispASR（CUDA / Vulkan）推理引擎：Whisper / Qwen3 GGUF
+crisp_engine.py         # CrispASR（CUDA / Vulkan）推理引擎：Qwen3 / Cohere / FireRedASR2 GGUF
 applog.py               # 运行日志（转录/加载/下载事件 → logs/app-年月.log；并行实例按 PID 分文件）
 instance_lock.py        # 跨进程锁与单实例守卫（msvcrt/flock；state 落 %LOCALAPPDATA%）
 chatllm_engine.py       # ASR 输出诊断辅助（VAD 诊断／退化输出检测，原 chatllm 后端）
@@ -512,7 +562,7 @@ slicing.py              # 长音频切片纯函数层（切片计划/合并去�
 model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；CLI --profile 同源）
 transcription_service.py# 转录编排 mixin（WebBackend 继承：单片/切片/ffmpeg 就绪）
 transcription_queue.py  # 转录队列（单 worker FIFO；暂停/恢复、进度、结果；事件经 SSE 推送）
-tests/                  # 单元测试 336 例（unittest；python -m unittest discover -s tests）
+tests/                  # 单元测试 361 例（unittest；python -m unittest discover -s tests）
 fa_aligner.py           # ForcedAligner 字级时间轴（OpenVINO 卡拉OK逐字用，调 chatllm main.exe）
 diarize.py              # 说话者分离引擎（外部 ONNX，不依赖 torch）
 audio_io.py             # 音频读取（16k mono，零 librosa/numba）
@@ -547,7 +597,7 @@ pip install -r requirements.txt        # 或 requirements-lock.txt（精确锁�
 python app_webview.py          # 启动 WebView 界面
 ```
 
-运行测试（336 例，无需模型即可跑绝大部分）：
+运行测试（361 例，无需模型即可跑绝大部分）：
 
 ```bash
 python -m unittest discover -s tests
@@ -583,7 +633,7 @@ build_webview.bat              # 一次产出两种包：
 |------|--------------------|----------------------------------|
 | 操作系统 | Windows 10 / 11（64-bit）| Windows 10 / 11（64-bit）|
 | RAM | 6 GB（峰值约 4.8 GB）| 8 GB 以上 |
-| 硬盘 | 2 GB（0.6B 约 1.2 GB）| 依模型：Whisper Large 约 3.1 GB |
+| 硬盘 | 2 GB（0.6B 约 1.2 GB）| 依模型：Qwen3-ASR-1.7B F16 约 4.4 GB |
 | GPU | 不需要 | NVIDIA（CUDA 13 需驱动 ≥580）或 Vulkan 1.2+（NVIDIA / AMD / Intel）|
 | WebView2 | Windows 11 内建；Windows 10 需安装 Edge WebView2 Runtime | 同左 |
 
@@ -598,7 +648,9 @@ build_webview.bat              # 一次产出两种包：
 | **Cohere Transcribe 2 GGUF（CrispASR）** | [cstr/cohere-transcribe-2.0-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF)（Q4 / Q8 / F16） |
 | **Cohere Transcribe 2 Nano GGUF（CrispASR）** | [cstr/cohere-transcribe-2.0-nano-GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF)（Q4 / Q8 / F16） |
 | **Cohere Transcribe 2 原始模型** | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) ／ [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)（Apache-2.0） |
-| **OpenAI Whisper GGML（官方）** | [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)（base / small / medium / large-v2 / large-v3-turbo）|
+| **FireRedASR2-AED GGUF（CrispASR）** | [cstr/firered-asr2-aed-GGUF](https://huggingface.co/cstr/firered-asr2-aed-GGUF)（Q4 / Q8 / F16） |
+| **FireRedASR2-AED 原始模型** | [FireRedTeam/FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED)（Apache-2.0，[FireRedASR2S](https://github.com/FireRedTeam/FireRedASR2S)） |
+| FireRedPunc GGUF（FireRedASR2 标点恢复） | [cstr/fireredpunc-GGUF](https://huggingface.co/cstr/fireredpunc-GGUF)（Q8） |
 | qwen3 ForcedAligner GGUF（存**模型目录** `ov_models/`）| [cstr/qwen3-forced-aligner-0.6b-GGUF](https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF) |
 | 0.6B OpenVINO INT8 | [dseditor](https://huggingface.co/dseditor/Qwen3-ASR-0.6B-INT8_ASYM-OpenVINO) ／ [Echo9Zulu](https://huggingface.co/Echo9Zulu/Qwen3-ASR-0.6B-INT8_ASYM-OpenVINO) |
 | 1.7B OpenVINO INT8 KV-Cache | [dseditor/Qwen3-ASR-1.7B-INT8_OpenVINO](https://huggingface.co/dseditor/Qwen3-ASR-1.7B-INT8_OpenVINO) |

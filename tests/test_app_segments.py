@@ -5,7 +5,7 @@ from common import *  # noqa: F401,F403
 
 import numpy as np
 from engine_types import TranscribeResult
-from app import (GAP_SEC, SAMPLE_RATE, ASREngine, _assign_ts, _resolve_backend,
+from app import (GAP_SEC, SAMPLE_RATE, ASREngine, _assign_ts,
                  _split_to_lines)
 
 
@@ -86,23 +86,12 @@ class TestEnforceChunkLimit(unittest.TestCase):
         self.assertEqual(out, [(5.0, 6.0, chunk, "说话者1")])
 
 
-class TestResolveBackend(unittest.TestCase):
-    def test_whisper(self):
-        self.assertEqual(_resolve_backend("Whisper (CRISPASR)", "Whisper Large Turbo"),
-                         ("crispasr", "turbo"))
-        self.assertEqual(_resolve_backend("Whisper", "Whisper Base"), ("crispasr", "base"))
-
-    def test_openvino(self):
-        self.assertEqual(_resolve_backend("Qwen", "Qwen3-ASR-1.7B INT8"), ("openvino", "1.7B"))
-        self.assertEqual(_resolve_backend("Qwen", "Qwen3-ASR-0.6B"), ("openvino", "0.6B"))
-
-
 class TestEngineContract(unittest.TestCase):
     """两引擎的取消事件契约与结构化返回值（webview_backend 统一依赖）"""
 
     def test_cancel_event_present(self):
-        from crisp_engine import CrispWhisperEngine
-        for eng in (ASREngine(), CrispWhisperEngine()):
+        from crisp_engine import CrispAsrEngine
+        for eng in (ASREngine(), CrispAsrEngine()):
             self.assertTrue(hasattr(eng, "cancel_event"))
             self.assertFalse(eng.cancel_event.is_set())
             eng.cancel_event.set()

@@ -3,7 +3,7 @@
 问题背景
 --------
 本项目的组件会以 subprocess 衍生子程序：
-  • crispasr.exe（CrispASR / Whisper Vulkan）
+  • crispasr.exe（CrispASR / Vulkan·CUDA）
   • chatllm main.exe（ForcedAligner 字级时间轴对齐，OpenVINO 卡拉OK逐字用）
 Windows 不像 POSIX 会在父进程死亡时连带回收子程序——若使用者在「识别
 到一半」关窗、或主进程崩溃／被任务管理器强制结束，这些子程序就成为孤儿

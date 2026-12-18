@@ -217,17 +217,6 @@ _SHA256_MANIFEST: dict[str, str] = {
         "62d59a487d8ba877d0bd1638c53aa06a810bdb104fb776a27ec2204521711006",
     "altunenes/speaker-diarization-community-1-onnx/embedding_model.onnx":
         "b62448ababb2ee9fc1ce51870553507893ea427fb1fd77e199af425ff1ed0677",
-    # OpenAI Whisper GGML（ggerganov/whisper.cpp）
-    "ggerganov/whisper.cpp/ggml-base.bin":
-        "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-    "ggerganov/whisper.cpp/ggml-small.bin":
-        "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-    "ggerganov/whisper.cpp/ggml-medium.bin":
-        "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
-    "ggerganov/whisper.cpp/ggml-large-v2.bin":
-        "9a423fe4d40c82774b6af34115b8b935f34152246eb19e80e376071d3f999487",
-    "ggerganov/whisper.cpp/ggml-large-v3-turbo.bin":
-        "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
     # qwen3 ForcedAligner GGUF（CrispASR -am）
     "cstr/qwen3-forced-aligner-0.6b-GGUF/qwen3-forced-aligner-0.6b-q4_k.gguf":
         "a7bb4cbeacc6414f11a5d23dc7661a51a941a71e6d559dc7b408b52473f2ae84",
@@ -261,6 +250,18 @@ _SHA256_MANIFEST: dict[str, str] = {
         "da00cec556885a60d47234b4def0dbdd08394df4d4df13866d7cd9726c23ccd9",
     "cstr/qwen3-asr-1.7b-ja-anime-GGUF/qwen3-asr-1.7b-ja-anime-q8_0.gguf":
         "f173ceddb15b59177575a101491862bd362cd85f2e7a6bac811fbc53411596a1",
+    # FireRedASR2-AED GGUF（--backend firered-asr，需核心 0.8.58+）
+    "cstr/firered-asr2-aed-GGUF/firered-asr2-aed-q4_k.gguf":
+        "c5f40fe5b467296395027c7397d87043a39e3223fcd049056ed5ba88974e9e0d",
+    "cstr/firered-asr2-aed-GGUF/firered-asr2-aed-q8_0.gguf":
+        "5359ed16541abbaa2b0379c87f5f91a030ead6047bf47c743074ea9dc66e5ec5",
+    "cstr/firered-asr2-aed-GGUF/firered-asr2-aed.gguf":
+        "5c4fb6991a76f644adbe18dce5d542237ddcc17102a8f329b3ff38c3404888b7",
+    # FireRedPunc GGUF（FireRedASR2 路径的标点恢复）
+    "cstr/fireredpunc-GGUF/fireredpunc-q8_0.gguf":
+        "0d546cb44cf3692c6b25d3b02cf7a99c507e29176c260f3ea5d79ae7879d25b3",
+    "cstr/fireredpunc-GGUF/fireredpunc.gguf":
+        "c05c701a567542fb30304c9ca4b17da43222ddcae72dcba8f27188618186888d",
     # dseditor/Collection（FA .bin 与 ffmpeg.zip——ffmpeg.zip 是可执行压缩包）
     "dseditor/Collection/qwen3-focedaligner-0.6b.bin":
         "bfccb1316a7bc890660fc5d1c8bbcc6477b05fb0ca13417aa65a1443f85089d5",
@@ -548,7 +549,7 @@ def download_1p7b(model_dir: Path, progress_cb=None):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# CrispASR(Whisper) 核心 + Breeze-ASR-26 GGML 模型（按需下载，不进 EXE）
+# CrispASR 核心与各后端模型（按需下载，不进 EXE）
 # ══════════════════════════════════════════════════════════════════════
 
 # ── CrispASR 核心：多加速版本（Vulkan / CUDA / CPU）─────────────────────
@@ -877,7 +878,7 @@ def recommend_crispasr_variant(hw: dict | None = None) -> dict:
     推荐政策：
       • 有 NVIDIA（Windows）→ 默认 CUDA（依驱动版本选 CUDA 13 / CUDA 12）：
                       NVIDIA 用户原生加速路线，Flash Attention／GEMM 走原生核心，
-                      大模型（Whisper Large／Turbo、Qwen3-1.7B）推理速度普遍优于
+                      大模型（Qwen3-1.7B、Cohere Transcribe 2）推理速度普遍优于
                       Vulkan。
       • 没有 NVIDIA → 一律 Vulkan（Windows 没有 ROCm/SYCL 版，Vulkan 就是最佳解）
       • 非 Windows  → 不推荐 CUDA：安装包（crispasr-windows-*.zip）目前仅出
@@ -945,64 +946,6 @@ def recommend_crispasr_variant(hw: dict | None = None) -> dict:
 
     return {"recommended": recommended, "reason": reason,
             "hardware": hw, "options": options}
-
-# OpenAI Whisper 官方模型 GGML（ggerganov/whisper.cpp，HuggingFace 官方镜像）：
-# CrispASR 的 whisper 后端（whisper.cpp 分支）原生兼容这批单文件 GGML。
-# 尺寸 → (repo, 文件名, 约大小 MB)。turbo = large-v3-turbo。
-_WHISPER_SIZES: dict[str, tuple[str, str, int]] = {
-    "base":   ("ggerganov/whisper.cpp", "ggml-base.bin",        148),
-    "small":  ("ggerganov/whisper.cpp", "ggml-small.bin",       488),
-    "medium": ("ggerganov/whisper.cpp", "ggml-medium.bin",      1530),
-    "large":  ("ggerganov/whisper.cpp", "ggml-large-v2.bin",    3110),
-    "turbo":  ("ggerganov/whisper.cpp", "ggml-large-v3-turbo.bin", 1620),
-}
-_WHISPER_DEFAULT_SIZE = "base"
-
-
-def whisper_ggml_filename(size: str) -> str:
-    """尺寸代码（base/small/medium/large/turbo）→ Whisper GGML 文件名。"""
-    return _WHISPER_SIZES.get(size, _WHISPER_SIZES[_WHISPER_DEFAULT_SIZE])[1]
-
-
-def quick_check_whisper_ggml(crispasr_dir: Path,
-                             size: str = _WHISPER_DEFAULT_SIZE) -> bool:
-    """指定尺寸的 OpenAI Whisper GGML 是否就位于 crispasr_dir（排除 LFS pointer）。
-
-    只看根目录：引擎加载、download_whisper_ggml、missing_files_whisper_ggml 用的
-    都是 crispasr_dir/<fname>。旧实现还递归找子目录——模型只在某个子目录里时，
-    这里报「已就绪」、加载时就不下载，随后因根目录没有文件而失败。
-    """
-    return _file_is_real(Path(crispasr_dir) / whisper_ggml_filename(size))
-
-
-def download_whisper_ggml(crispasr_dir: Path,
-                          size: str = _WHISPER_DEFAULT_SIZE, progress_cb=None):
-    """下载 OpenAI Whisper GGML 至 crispasr_dir（与 crispasr.exe 同层）。
-
-    来源为 ggerganov/whisper.cpp（HuggingFace）。GitHub 来源不套用 HF 镜像，
-    但 whisper.cpp 的模型托管在 HF 上 → 支持镜像回退（_download_file_with_fallback）。
-    """
-    repo, fname, _mb = _WHISPER_SIZES.get(size, _WHISPER_SIZES[_WHISPER_DEFAULT_SIZE])
-    url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
-    dest = Path(crispasr_dir) / fname
-    if _file_is_real(dest):
-        if progress_cb:
-            progress_cb(1.0, f"Whisper {size} 已存在")
-        return
-    Path(crispasr_dir).mkdir(parents=True, exist_ok=True)
-    if progress_cb:
-        progress_cb(0.0, f"下载 OpenAI Whisper（{size}）…")
-
-    def _cb(done: int, total_b: int):
-        if progress_cb and total_b > 0:
-            progress_cb(done / total_b,
-                        f"下载 Whisper {size}…  {done/1_048_576:.1f} / {total_b/1_048_576:.1f} MB")
-
-    _download_file(url, dest, progress_cb=_cb)
-    if not _file_is_real(dest):
-        raise RuntimeError(f"Whisper {size} 下载后校验失败：{dest}")
-    if progress_cb:
-        progress_cb(1.0, f"OpenAI Whisper（{size}）就绪")
 
 
 def installed_crispasr_info(crispasr_dir: Path) -> dict:
@@ -1209,11 +1152,11 @@ def _download_ffmpeg_locked(dest_dir: Path, progress_cb=None):
 
 
 
-# ── qwen3 ForcedAligner GGUF（CrispASR -am 对齐器，Whisper 核心专用 FA）──
-# crispasr.exe -am <gguf> -falign：用 CTC 对齐器的字级时间轴覆盖 whisper 自带
-# 的（较粗）时间戳。同作者(cstr)上传，与 crispasr 的 -am 界面兼容。
+# ── qwen3 ForcedAligner GGUF（CrispASR -am 对齐器，CrispASR 核心专用 FA）──
+# crispasr.exe -am <gguf> -falign：用 CTC 对齐器的字级时间轴覆盖后端自带的
+# （较粗）时间戳。同作者(cstr)上传，与 crispasr 的 -am 界面兼容。
 #
-# 存放位置：**模型目录**（model_dir，默认 ov_models/），与 Qwen／Whisper 等模型
+# 存放位置：**模型目录**（model_dir，默认 ov_models/），与 Qwen／Cohere 等模型
 # 同层。旧版放在 crispasr/ 核心目录里——换加速版本／升版时该目录的 exe/dll 会
 # 先被清掉（见 _download_crispasr_core_locked），用户「卸载重装保留配置」时也
 # 容易把这个 643 MB 的档一起删掉（issue #7）。迁移后：核心目录只放核心，
@@ -1484,6 +1427,127 @@ def download_cohere2_gguf(model_dir: Path, model: str = "cohere2",
         progress_cb(1.0, f"✅ {fname}")
 
 
+# ── FireRedASR2-AED GGUF（crispasr --backend firered-asr，需核心 0.8.58+）──
+# FireRedTeam/FireRedASR2-AED（1.1B，Apache-2.0）：Conformer 编码器 + 自回归
+# 解码器（核心 0.8.58 运行日志 beam=3）。普通话／英语／20+ 中文方言与中英混说，
+# Mandarin 平均 CER 3.05%（官方评测优于 Qwen3-ASR-1.7B 的 3.76%）。
+#   • 英文输出全大写（上游以大写英文语料训练）→ crisp_engine 还原常规大小写；
+#   • 原生不出标点 → FireRedPunc 后处理恢复（见下方 _FIRERED_PUNC_*）；
+#   • 原生不输出 token 时间戳 → 强制挂 qwen3 ForcedAligner 才有字级时间轴；
+#   • 输入上限 60 秒（上游说明：更长会幻觉、>200 秒位置编码报错）→ 显式切片。
+# 存放位置：模型目录（ov_models/），与 Qwen／Cohere GGUF 同层；crisp_engine 依
+# 文件名含 "firered" 推断后端。
+_FIRERED_ASR2_GGUF_REPO = "cstr/firered-asr2-aed-GGUF"
+_FIRERED_ASR2_GGUF_BASE = f"https://huggingface.co/{_FIRERED_ASR2_GGUF_REPO}/resolve/main"
+_FIRERED_ASR2_GGUF_FILES = {
+    "q4": "firered-asr2-aed-q4_k.gguf",   # 轻量 ~919 MB（上游推荐档）
+    "q8": "firered-asr2-aed-q8_0.gguf",   # 精确 ~1.4 GB
+    "f16": "firered-asr2-aed.gguf",       # 全精度（参考档）~2.3 GB
+}
+_FIRERED_ASR2_GGUF_DEFAULT = "q4"
+
+
+def firered_asr2_gguf_filename(quant: str = _FIRERED_ASR2_GGUF_DEFAULT) -> str:
+    """量化代码（q4/q8/f16）→ FireRedASR2-AED GGUF 文件名（未知时返回 q4）。"""
+    return _FIRERED_ASR2_GGUF_FILES.get(quant, _FIRERED_ASR2_GGUF_FILES[_FIRERED_ASR2_GGUF_DEFAULT])
+
+
+def quick_check_firered_asr2_gguf(model_dir: Path,
+                                  quant: str = _FIRERED_ASR2_GGUF_DEFAULT) -> bool:
+    """指定量化的 FireRedASR2-AED GGUF 是否存在且非残缺（大小下限同 qwen3 系）。"""
+    return _gguf_is_real(Path(model_dir) / firered_asr2_gguf_filename(quant))
+
+
+def missing_files_firered_asr2_gguf(model_dir: Path,
+                                    quant: str = _FIRERED_ASR2_GGUF_DEFAULT) -> list[str]:
+    """指定量化的 FireRedASR2-AED GGUF 缺了哪些（相对 model_dir）。"""
+    fname = firered_asr2_gguf_filename(quant)
+    return [] if _gguf_is_real(Path(model_dir) / fname) else [fname]
+
+
+def download_firered_asr2_gguf(model_dir: Path,
+                               quant: str = _FIRERED_ASR2_GGUF_DEFAULT, progress_cb=None):
+    """下载指定量化的 FireRedASR2-AED GGUF 至 model_dir（通常为 ov_models/）。
+
+    progress_cb(pct: float, msg: str)。支持断点续传与 HF 镜像。
+    """
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    fname = firered_asr2_gguf_filename(quant)
+    dest  = model_dir / fname
+    if _gguf_is_real(dest):      # 残档不放行，落到 _download_file 断点续传补全
+        if progress_cb:
+            progress_cb(1.0, f"{fname} 已存在")
+        return
+
+    def _cb(done: int, total_b: int):
+        if progress_cb and total_b > 0:
+            progress_cb(
+                done / total_b,
+                f"下载 {fname}…  {done/1_048_576:.0f} / {total_b/1_048_576:.0f} MB",
+            )
+
+    _download_file(f"{_FIRERED_ASR2_GGUF_BASE}/{fname}", dest, progress_cb=_cb)
+    if progress_cb:
+        progress_cb(1.0, f"✅ {fname}")
+
+
+# ── FireRedPunc GGUF（FireRedASR2 路径的标点恢复，crispasr --punc-model）──
+# FireRedASR2-AED 原生不出标点；FireRedPunc（FireRedTeam，BERT-base 12 层、
+# 21128 词表、5 类标点分类器，Apache-2.0）负责补回「，。？！」。
+# 不显式指定时 crispasr 会自行联网拉档到 ~/.cache/crispasr，失败要等三路
+# 超时；故由本工具下载到模型目录并显式传路径。上游推荐 Q8_0（Q4_K 偶尔漏逗号）。
+_FIRERED_PUNC_REPO   = "cstr/fireredpunc-GGUF"
+_FIRERED_PUNC_BASE   = f"https://huggingface.co/{_FIRERED_PUNC_REPO}/resolve/main"
+_FIRERED_PUNC_FILES  = {
+    "q8": "fireredpunc-q8_0.gguf",   # 推荐 108,664,800 B（标点分类对量化敏感）
+    "f16": "fireredpunc.gguf",       # 全精度 203,873,216 B
+}
+_FIRERED_PUNC_DEFAULT = "q8"
+# 完整性大小下限（略低于上游字节数）。不用 _gguf_is_real 的 100 MB 通用下限：
+# Q8 档只有 108 MB，下到 101 MB 的残档也会被通用下限当成完整文件。
+_FIRERED_PUNC_MIN_BYTES = {"q8": 108_000_000, "f16": 200_000_000}
+
+
+def firered_punc_filename(quant: str = _FIRERED_PUNC_DEFAULT) -> str:
+    return _FIRERED_PUNC_FILES.get(quant, _FIRERED_PUNC_FILES[_FIRERED_PUNC_DEFAULT])
+
+
+def _firered_punc_is_real(path: Path, quant: str) -> bool:
+    key = quant if quant in _FIRERED_PUNC_MIN_BYTES else _FIRERED_PUNC_DEFAULT
+    return _file_is_real(path) and path.stat().st_size >= _FIRERED_PUNC_MIN_BYTES[key]
+
+
+def quick_check_firered_punc(model_dir: Path,
+                             quant: str = _FIRERED_PUNC_DEFAULT) -> bool:
+    """FireRedPunc GGUF 是否存在且非残缺（非 LFS 指针 ＋ 大小不低于该档下限）。"""
+    return _firered_punc_is_real(Path(model_dir) / firered_punc_filename(quant), quant)
+
+
+def download_firered_punc(model_dir: Path,
+                          quant: str = _FIRERED_PUNC_DEFAULT, progress_cb=None):
+    """下载 FireRedPunc GGUF 至 model_dir（通常为 ov_models/）。支持断点续传与 HF 镜像。"""
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    fname = firered_punc_filename(quant)
+    dest  = model_dir / fname
+    if _firered_punc_is_real(dest, quant):
+        if progress_cb:
+            progress_cb(1.0, f"{fname} 已存在")
+        return
+
+    def _cb(done: int, total_b: int):
+        if progress_cb and total_b > 0:
+            progress_cb(
+                done / total_b,
+                f"下载 {fname}…  {done/1_048_576:.0f} / {total_b/1_048_576:.0f} MB",
+            )
+
+    _download_file(f"{_FIRERED_PUNC_BASE}/{fname}", dest, progress_cb=_cb)
+    if progress_cb:
+        progress_cb(1.0, f"✅ {fname}")
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 完整性检查
 # ══════════════════════════════════════════════════════════════════════
@@ -1573,14 +1637,6 @@ def missing_files_1p7b(model_dir: Path) -> list[str]:
     kv_dir = model_dir / "qwen3_asr_1p7b_kv_int8"
     names = _1P7B_REQUIRED_BIN + _1P7B_REQUIRED_OTHER
     return [f"{kv_dir.name}/{n}" for n in names if not _file_is_real(kv_dir / n)]
-
-
-def missing_files_whisper_ggml(crispasr_dir: Path,
-                               size: str = _WHISPER_DEFAULT_SIZE) -> list[str]:
-    """指定尺寸的 Whisper GGML 缺了哪些（相对 crispasr_dir）。"""
-    fname = whisper_ggml_filename(size)
-    d = Path(crispasr_dir)
-    return [] if _file_is_real(d / fname) else [fname]
 
 
 def missing_files_qwen3_asr_gguf(model_dir: Path,

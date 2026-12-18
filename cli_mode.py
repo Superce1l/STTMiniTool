@@ -108,7 +108,7 @@ def _make_backend(args):
 
 # ── 用途 profile → (引擎, 模型) 映射 ───────────────────────────────────
 #   基础模式已从 GUI 移除，CLI 保留 --profile 语义：zh=中文（OpenVINO）、
-#   ja=日语动漫（CrispASR）、whisper=官方 Whisper（按硬件挑尺寸）。
+#   ja=日语动漫（CrispASR）。
 def _profile_pick(be, key: str, hw: dict | None = None) -> dict | None:
     """返回 {"core","model","present"}；未知 key 回 None。
 
@@ -123,7 +123,6 @@ def _profile_pick(be, key: str, hw: dict | None = None) -> dict | None:
         "zh":  ("OpenVINO", "Qwen3-ASR-1.7B INT8" if has_gpu else "Qwen3-ASR-0.6B"),
         "ja":  ("CrispASR", "Qwen3-ASR-1.7B 日语动漫 Q8 (CRISPASR)" if has_gpu
                 else "Qwen3-ASR-1.7B 日语动漫 Q4 (CRISPASR)"),
-        "whisper": ("CrispASR", "Whisper Large Turbo" if has_gpu else "Whisper Base"),
     }
     pick = table.get(key)
     if pick is None:
@@ -409,7 +408,7 @@ def cmd_profiles(args) -> int:
     with _stdout_to_stderr() as out:
         hw_text = _hardware_text(hw)
         profiles = []
-        for key in ("zh", "ja", "whisper"):
+        for key in ("zh", "ja"):
             p = _profile_pick(be, key, hw)
             if p is None:
                 continue
@@ -478,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("-l", "--language", default="",
                    help="语言，如 Chinese／English／Japanese；留空＝自动检测")
     t.add_argument("--hint", default="", help="识别提示（人名、术语、背景说明）")
-    t.add_argument("--profile", choices=("zh", "ja", "whisper"),
+    t.add_argument("--profile", choices=("zh", "ja"),
                    help="按用途选模型（见 profiles 子命令）")
     t.add_argument("--diarize", action="store_true", help="启用说话者分离")
     t.add_argument("--speakers", type=int, help="说话者人数（留空＝自动）")

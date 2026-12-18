@@ -1,14 +1,14 @@
 """
-crisp_engine.py — CrispASR (ggml / Vulkan) Whisper 推理后端
+crisp_engine.py — CrispASR (ggml / Vulkan) 推理后端
 
-定位：把 CrispASR 的 whisper backend 当作本项目的第三个推理引擎（与
-ASREngine[OpenVINO] 并列），用来加载 Whisper
-类模型（默认 OpenAI Whisper 官方 GGML）。
+定位：把 CrispASR 当作本项目的 GPU 推理引擎（与 ASREngine[OpenVINO] 并列），
+用来加载 Qwen3-ASR GGUF（qwen3 / qwen3-ja）、Cohere Transcribe 2 GGUF
+（cohere2 / cohere2-nano）与 FireRedASR2-AED GGUF（firered2）。
 
 设计重点：
-  • CrispASR 是 whisper.cpp fork，crispasr.exe 自己会输出 SRT（含分段时间轴），
-    因此本引擎不需重造 VAD/chunk/FA，本质是「调用 crispasr.exe → 读 SRT →
-    写回」。
+  • CrispASR 是多后端 runtime（ggml C++），crispasr.exe 自己会输出 SRT（含分段
+    时间轴），因此本引擎不需重造 VAD/chunk/FA，本质是「调用 crispasr.exe → 读
+    SRT → 写回」。
   • GPU 后端由 load(gpu_backend=) 决定，对应「使用者选的 CrispASR 加速版本」
     （downloader.crispasr_gpu_backend）：
       - vulkan（默认）：Windows 通吃 Intel/AMD 核显与 NVIDIA 独显，体积最小。
@@ -18,8 +18,8 @@ ASREngine[OpenVINO] 并列），用来加载 Whisper
   • 界面对齐 app.py 既有引擎契约：load / ready / transcribe / process_file /
     processor / diar_engine / use_aligner / aligner / _lock。
 
-对外界面（app.py 的 _load_models[crispasr 分支] 会这样调用）：
-    eng = CrispWhisperEngine()
+对外界面（webview_backend._load_crispasr 会这样调用）：
+    eng = CrispAsrEngine()
     eng.load(model_path=..., crispasr_dir=..., device_id=0, cb=set_status)
     srt = eng.process_file(audio_path, progress_cb=..., language=..., ...)
 """
@@ -77,17 +77,111 @@ _SERVER_STOP_GRACE_SECS = 5.0
 
 # 流式模式输出停滞上限（秒）：超过此时长没有任何新输出行才判挂死。
 # 注意不能太小：qwen3 后端可能先做 LID 初始化与音频扫描（几十秒无输出），
-# 且上游明确不出 progress 行（-pp 仅 whisper 后端有效），进度只能靠
+# 且上游对 qwen3 / cohere_v2 后端不输出 progress 行，进度只能靠
 # 「行活跃度」近似回报，停滞看门狗是唯一的挂死防线。
 _PROC_STALL_TIMEOUT_SECS = 180
 
-# 默认 crispasr 目录与模型文件名
+# 默认 crispasr 目录
 _DEFAULT_CRISPASR_DIR = BASE_DIR / "crispasr"
-_DEFAULT_MODEL_NAME   = "ggml-base.bin"   # OpenAI Whisper Base（ggerganov/whisper.cpp）
 # qwen3 ForcedAligner GGUF（FA 对齐器）文件名样式；与 app.py 的 _DEFAULT_MODEL_DIR
 # 同口径放在模型目录，crispasr_dir 只作旧版兼容备援（issue #7）。
 _ALIGNER_GLOB = "qwen3-forced-aligner-0.6b-*.gguf"
 _DEFAULT_OV_MODEL_DIR = BASE_DIR / "ov_models"
+# FireRedPunc（FireRedASR2 路径的标点恢复模型）文件名样式，与对齐器同置模型目录。
+_FIRERED_PUNC_GLOB = "fireredpunc-*.gguf"
+# 完整档大小下限（略低于上游字节数；q8_0 = 108,664,800 B），其它档按 50 MB 兜底
+_FIRERED_PUNC_MIN_BYTES = {"fireredpunc-q8_0.gguf": 108_000_000}
+
+# ── FireRedASR2-AED（--backend firered-asr）专用参数 ──────────────────────
+# FireRedASR2-AED（FireRedTeam，1.1B）：Conformer 编码器 + 自回归解码器（核心
+# 0.8.58 运行日志：decoder layers=16、beam=3、约 30ms/token），英文以大写语料
+# 训练 → 输出全大写。与 Qwen／Cohere 路径的差异（0.8.58 实测）：
+#   ① 原生不出标点 → 挂 FireRedPunc（--punc-model <gguf>）恢复；不显式指定时
+#      crispasr 会自行联网拉取 fireredpunc 到 ~/.cache/crispasr，失败要等
+#      WinHTTP/curl/wget 三路超时（实测白等 40 秒），故一律显式给路径或 none。
+#   ② 无语言检测且 -l 缺省视为 auto → 会探测 ggml-tiny.bin；模型本身中英混说
+#      免切换，直接 --lid-backend off，省掉探测。
+#   ③ 模型输入上限 60 秒。实测核心默认也按 30 秒切片，这里仍显式 -ck 30 固定
+#      下来（不依赖核心版本的默认值）；关键是 overlap=0 ＋ lcs-dedup=off：默认
+#      3 秒重叠 + LCS 去重会在接缝留下重复短语（63 秒样本多出 35 个重复
+#      token），零重叠时切点由核心落在窗尾的安静处（实测两次切点都落在语音
+#      间隙），token 数与原文一致。
+#   ④ 解码期间零输出：启动诊断十几行之后，到全部解码结束之前没有任何输出
+#      （250 秒样本实测 70 秒里只有开头 10 秒有行；qwen3 则每片都印行、最大
+#      间隔 4.7 秒）→ 固定 180 秒的停滞看门狗会误杀约 10 分钟以上的音频，该
+#      后端改用按时长放宽的上限（_firered_stall_limit）并按时长估算进度。
+# 字级时间轴：后端原生不输出 token 时间戳（t0=-1），必须挂 qwen3 ForcedAligner
+# （-am -falign）才有字级时间轴 → FireRed 路径下 FA 是必需项。
+# 输出走 -ojf（JSON）：分段 text 含标点、words 含对齐器时间戳，零重叠切片下两者
+# 逐字一致（-osrt -ml 1 的 SRT 不带标点；-otxt 又会被 -ml 1 切成逐 token 一行）。
+_FIRERED_CHUNK_ARGS = ["-ck", "30", "--chunk-overlap", "0", "--lcs-dedup", "off"]
+_FIRERED_NO_TS_MSG = ("FireRedASR2 没有产生字级时间轴：需要时间轴对齐器"
+                      "（qwen3 ForcedAligner GGUF，模型目录 ov_models/ 下）。")
+# firered-asr 无输出上限：已知时长 → max(180, 3×时长 + 120)；未知时长 → 1 小时
+_FIRERED_SILENT_LIMIT_UNKNOWN = 3600.0
+# 进度估算用的 RTF 基线（实测 GTX 1660 SUPER / CUDA：0.28；Vulkan 与 CPU 偏慢，
+# 估高一点只是让进度条先慢后快，不会误报）与模型加载常数
+_FIRERED_RTF_GPU   = 0.35
+_FIRERED_RTF_CPU   = 1.20
+_FIRERED_LOAD_SECS = 6.0
+
+
+def _find_firered_punc(*dirs: Path) -> Path | None:
+    """依序在给定目录查找 FireRedPunc GGUF（模型目录 → crispasr 目录）。
+
+    同目录有多档时优先 q8_0（本工具下载的档；Q4_K 上游注明会漏逗号），跳过
+    imatrix 附件；并按大小排除 LFS 指针与残档——q8_0 完整档 108 MB，下到一半
+    的文件交给 crispasr 只会加载失败。
+    """
+    seen: set[str] = set()
+    cands: list[tuple[int, int, str, Path]] = []   # (非 q8_0, 目录次序, 名字, 路径)
+    for di, d in enumerate(dirs):
+        if not d:
+            continue
+        d = Path(d)
+        try:
+            key = str(d.resolve())
+        except OSError:
+            key = str(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        for g in sorted(d.glob(_FIRERED_PUNC_GLOB)):
+            if not g.is_file() or "imatrix" in g.name.lower():
+                continue
+            try:
+                size = g.stat().st_size
+            except OSError:
+                continue
+            floor = _FIRERED_PUNC_MIN_BYTES.get(g.name.lower(), 50 * 1024 * 1024)
+            if size >= floor:
+                cands.append((0 if "q8_0" in g.name.lower() else 1, di, g.name.lower(), g))
+    if not cands:
+        return None
+    return min(cands)[3]
+
+
+def _firered_stall_limit(audio_secs: float | None) -> float:
+    """firered-asr 的「无输出」看门狗上限（秒）。
+
+    该后端解码全程零输出（见 _FIRERED_CHUNK_ARGS 的说明④），沿用固定 180 秒会把
+    约 10 分钟以上的正常解码误杀。已知音频时长 → max(180, 3×时长 + 120)：实测
+    RTF 0.28，给到 3 倍实时仍无输出才判挂死；时长未知（取不到时长）→ 1 小时。
+    """
+    if not audio_secs or audio_secs <= 0:
+        return float(_FIRERED_SILENT_LIMIT_UNKNOWN)
+    return max(float(_PROC_STALL_TIMEOUT_SECS), 3.0 * float(audio_secs) + 120.0)
+
+
+def _audio_secs(path: Path | str) -> float | None:
+    """音频时长（秒）；取不到回 None（只影响看门狗上限与进度估算，不阻断转录）。"""
+    try:
+        import soundfile as sf
+        info = sf.info(str(path))
+        dur = float(info.duration)
+        return dur if info.frames > 0 and dur > 0 else None
+    except Exception:
+        return None
 
 
 def _find_aligner_gguf(*dirs: Path) -> Path | None:
@@ -114,23 +208,39 @@ def _find_aligner_gguf(*dirs: Path) -> Path | None:
     return None
 
 
+# 本工具支持的 crispasr 后端（crispasr.exe `--backend`）：Qwen3-ASR、Cohere Transcribe 2
+# 与 FireRedASR2-AED。OpenAI Whisper 系列（whisper 架构，省略 --backend 时的默认主路径）
+# 已不再支持。
+_SUPPORTED_BACKENDS = frozenset({"qwen3", "qwen3-1.7b", "cohere_v2", "firered-asr"})
+
+
 def _infer_backend(model_path: Path | str) -> str:
     """依模型文件名推断 crispasr 后端（--backend）。
 
-    CrispASR 是多后端 runtime（whisper / qwen3 / parakeet …），同一支
-    crispasr.exe 靠 `--backend` 切换模型架构。OpenAI Whisper GGML 属 whisper
-    架构（默认，免标志）；Qwen3-ASR GGUF 文件名含 'qwen3' → 走 qwen3 后端，1.7B
-    用 'qwen3-1.7b'；Cohere Transcribe 2 GGUF 文件名含 'cohere' → 走 cohere_v2
-    后端（需核心 0.8.57+）。判断错误时 crispasr 会自报模型不符，不致默默产生垃圾。
+    CrispASR 是多后端 runtime，同一支 crispasr.exe 靠 `--backend` 切换模型架构。
+    Qwen3-ASR GGUF 文件名含 'qwen3' → 走 qwen3 后端，1.7B 用 'qwen3-1.7b'；
+    Cohere Transcribe 2 GGUF 文件名含 'cohere' → 走 cohere_v2 后端（需核心
+    0.8.57+）；FireRedASR2-AED GGUF 文件名含 'firered-asr' → 走 firered-asr 后端
+    （需核心 0.8.58+）。FireRedASR2-LLM（8B）CrispASR 没有实现，与其它无法
+    识别的文件一样抛 ValueError：不让它落到 crispasr 默认的 whisper 主路径，
+    也不会默默产生垃圾输出。
     """
     name = Path(model_path).name.lower()
+    if "firered" in name and "punc" not in name:
+        if "llm" in name:
+            raise ValueError(
+                f"CrispASR 不支持 FireRedASR2-LLM：{Path(model_path).name}"
+                "（仅支持 FireRedASR2-AED GGUF）")
+        return "firered-asr"
     if "qwen3" in name:
         return "qwen3-1.7b" if "1.7b" in name else "qwen3"
     if "cohere" in name:
         return "cohere_v2"
-    return "whisper"
+    raise ValueError(
+        f"无法识别的 CrispASR 模型文件：{Path(model_path).name}"
+        "（仅支持 Qwen3-ASR GGUF、Cohere Transcribe 2 GGUF 与 FireRedASR2-AED GGUF）")
 
-# app.py 传入的 language（如 "Chinese" / "自动检测"）→ whisper 语言代码
+# 调用端传入的 language（如 "Chinese" / "自动检测"）→ crispasr `-l` 语言代码
 _LANG_MAP = {
     "自动检测": None, "auto": None, "": None,
     "Chinese": "zh", "中文": "zh", "Mandarin": "zh",
@@ -155,11 +265,6 @@ _COHERE_V2_LANGS = frozenset({
     "zh", "en", "ja", "ko", "fr", "de", "es", "pt", "ar", "vi",
     "it", "nl", "pl", "el",
 })
-
-# 以空白分词、且分行器能以空格拼回词界的语言：whisper 挂 -sow 按词切段
-# 才安全（见 _build_cmd）。韩国语同样以空格分词（上游 2.1.0 修正），故纳入；
-# 中文／粤语／日文／泰文不以空白分词，不在此列。
-_SPACE_DELIMITED = frozenset({"en", "fr", "de", "es", "pt", "id", "ms", "vi", "ko"})
 
 
 def _default_threads() -> int:
@@ -385,23 +490,6 @@ def _ascii_workspace(audio_path: Path):
         yield src, work
 
 
-def _lid_model_path(crispasr_dir: Path | None = None) -> Path | None:
-    """找本地的 whisper ggml 给 qwen3 后端当 LID 模型（--lid-model）。
-
-    qwen3 后端启动要做语言识别，默认找 ggml-tiny.bin；本目录没有时 crispasr
-    会联网下载（失败要等 ~44 秒超时才继续，离线机器更久）。crispasr 目录里
-    通常已有 whisper ggml（base 随包、medium 等按需下载），任选其一即可。
-    找不到回 None（不挂标志，维持 crispasr 默认行为）。
-    """
-    d = Path(crispasr_dir) if crispasr_dir else _DEFAULT_CRISPASR_DIR
-    # 优先 tiny（体积最小、加载最快），否则退回任何 ggml whisper 模型
-    for cand in sorted(d.glob("ggml-*.bin"),
-                       key=lambda p: (("tiny" not in p.name), p.stat().st_size)):
-        if cand.is_file() and cand.stat().st_size > 10 * 1024 * 1024:
-            return cand
-    return None
-
-
 # ── 实时分段：常驻 server 的薄客户端 ──────────────────────────────────
 def _free_local_port() -> int:
     """取一个当前空闲的本地端口（crispasr --server 绑定用）。"""
@@ -458,7 +546,7 @@ class _CrispServer:
 
     为什么需要：录音页每说完一句就切一段上传，旧路径每段 spawn 一次
     crispasr.exe、模型每次重新上显存。实测（GTX 1660 SUPER / 核心 0.8.54）
-    固定开销 whisper base ≈0.6s、qwen3 Q8 ≈2.35s，占出字延迟 ~90%；
+    qwen3 Q8 固定开销 ≈2.35s，占出字延迟 ~90%；
     `--server` 只在启动时加载一次模型，POST /v1/audio/transcriptions 复用，
     单段回落到 ~0.2s（实测 0.17–0.23s）。
 
@@ -600,21 +688,13 @@ class _CrispServer:
             pass
 
 
-class CrispWhisperEngine:
-    """CrispASR(whisper backend) 推理引擎。
+class CrispAsrEngine:
+    """CrispASR 推理引擎（Qwen3-ASR / Cohere Transcribe 2，经 crispasr.exe 子进程）。
 
     文件转录：一次性子进程（`crispasr.exe -osrt -ml 1`，要字级时间轴与进度）。
     实时分段：常驻 `crispasr.exe --server`（见 _CrispServer），免去每段重新
     加载模型的固定开销；起不来时自动退回一次性子进程。
     """
-
-    # whisper_fa 做成 property：三处判定收敛一处（原先两处内联重复，改一处
-    # 漏一处即「字级时间轴走没走 -am 对齐」行为分叉）。
-    @property
-    def whisper_fa(self) -> bool:
-        """whisper 后端且对齐器就绪 → 字级时间轴走 -am 对齐链路。"""
-        return (self._backend == "whisper" and self.use_aligner
-                and bool(self._aligner_path))
 
     # use_aligner 做成 property：对齐器与模型不兼容时，**任何**调用端把它设成
     # True 都会被挡下（webview_backend.transcribe 每次转录都会依 UI 勾选重置，
@@ -625,15 +705,22 @@ class CrispWhisperEngine:
 
     @use_aligner.setter
     def use_aligner(self, v: bool):
-        self._use_aligner = bool(v) and not getattr(self, "_fa_blocked", False)
+        want = bool(v)
+        if (getattr(self, "_backend", None) == "firered-asr"
+                and getattr(self, "_aligner_path", None) is not None):
+            want = True      # FireRedASR2 的字级时间轴只能来自对齐器，不接受关闭
+        self._use_aligner = want and not getattr(self, "_fa_blocked", False)
 
     def _lang_code(self, language: str | None) -> str | None:
-        """界面语言名 → whisper 语言代码，并按后端能力过滤。
+        """界面语言名 → crispasr 语言代码，并按后端能力过滤。
 
         cohere_v2 只接受模型支持的 14 语，传不支持的语言码 crispasr 直接报错
         （整次转录无输出，0.8.57 实测）→ 改传 None 走模型原生自动检测；
-        其余后端行为不变（ Cantonese=yue 等本就只有 whisper/qwen3 语义）。
+        qwen3 系后端原样传递（Cantonese=yue 等）；firered-asr 一律不传：模型
+        本身中英／方言混说免切换，-l 缺省反而触发 LID 探测（见 _build_cmd）。
         """
+        if self._backend == "firered-asr":
+            return None
         code = _LANG_MAP.get(language, None) if language else None
         if (code and self._backend == "cohere_v2"
                 and code not in _COHERE_V2_LANGS):
@@ -652,18 +739,20 @@ class CrispWhisperEngine:
         self.processor   = None    # None → app.py 改用 SUPPORTED_LANGUAGES
         self.diar_engine = None
         # 时间轴对齐（FA）：用 qwen3 ForcedAligner GGUF + crispasr `-am <gguf> -falign`，
-        # 以 CTC 对齐器的字级时间轴覆盖 whisper 自带（较粗）的时间戳。gguf 存在才启用；
-        # 否则退回 whisper native 时间轴（仍可用，仅较不精确）。
+        # 以 CTC 对齐器的字级时间轴覆盖后端自带（较粗）的时间戳。gguf 存在才启用；
+        # 否则退回后端 native 时间轴（仍可用，仅较不精确）。
         # 标志真伪性供 app.py 共享 FA 流程判断（use_aligner=勾选、_fa_bin=模型就绪）。
         self.use_aligner   = False
         self.aligner       = False
         self._fa           = False
         self._fa_bin       = None   # FA gguf 路径（真值＝就绪）
         self._aligner_path = None   # Path: qwen3-forced-aligner-*.gguf
+        self._punc_path    = None   # Path: fireredpunc-*.gguf（仅 FireRedASR2 路径使用）
+        self._firered_rtf  = None   # float: firered-asr 上次实测耗时比（秒／秒音频）
         # 执行状态
         self._exe        = None    # Path: crispasr.exe
-        self._model_path = None    # Path: Whisper .bin / Qwen3-ASR .gguf
-        self._backend    = "whisper"  # crispasr 后端：whisper / qwen3 / qwen3-1.7b …
+        self._model_path = None    # Path: Qwen3-ASR / Cohere / FireRedASR2 .gguf
+        self._backend    = None    # crispasr 后端：qwen3 / qwen3-1.7b / cohere_v2 / firered-asr（load 时定）
         self._device_id  = 0       # GPU device id
         self._gpu_backend = "vulkan"  # --gpu-backend；None＝纯 CPU（挂 -ng）
         self._threads    = _default_threads()  # crispasr -t
@@ -676,19 +765,24 @@ class CrispWhisperEngine:
 
     # ══ 加载 ══════════════════════════════════════════════════════════
 
-    def load(self, model_path: Path = None, crispasr_dir: Path = None,
+    def load(self, model_path: Path, crispasr_dir: Path = None,
              device_id: int = 0, cb=None, aligner_path: Path = None,
              backend: str | None = None, gpu_backend: str | None = "vulkan",
-             cpu_threads: int = 0):
+             cpu_threads: int = 0, punc_path: Path = None):
         """验证 crispasr.exe 与模型存在即可（子程序模式无常驻加载）。
+
+        model_path：Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED 的 GGUF 路径（必填）。
 
         aligner_path：qwen3 ForcedAligner GGUF；None 时自动在模型目录（ov_models）
         与 crispasr_dir 内查找（模型目录优先）。
         找到 → 启用 FA（process_file 加 `-am <gguf> -falign`）；找不到 → 退回
-        whisper native 时间轴。
+        后端 native 时间轴。**FireRedASR2-AED 例外**：它原生不输出 token 时间戳
+        （0.8.58 实测 t0=-1），字级时间轴只能来自对齐器 → 缺对齐器直接报错，
+        不接受降级。
 
-        backend：crispasr 后端名（whisper / qwen3 / qwen3-1.7b …）。None 时依
-        模型文件名自动推断（whisper GGML→whisper、qwen3*.gguf→qwen3-1.7b）。
+        backend：crispasr 后端名（qwen3 / qwen3-1.7b / cohere_v2 / firered-asr）。
+        None 时依模型文件名自动推断（qwen3*.gguf→qwen3-1.7b、cohere*.gguf→
+        cohere_v2、firered-asr*.gguf→firered-asr）；无法识别的文件抛 ValueError。
 
         gpu_backend：crispasr.exe 的 `--gpu-backend`（vulkan / cuda）。传 None
         代表这份核心是 CPU 版或使用者选了纯 CPU 推理 → 改挂 `-ng`。调用端应
@@ -696,6 +790,9 @@ class CrispWhisperEngine:
 
         cpu_threads：crispasr 的 `-t`；0＝自动（_default_threads），>0＝指定。
         与 OpenVINO 引擎共用 settings 的 cpu_threads 键。
+
+        punc_path：FireRedPunc GGUF（仅 FireRedASR2 路径使用；None 时自动在模型
+        目录与 crispasr_dir 内查找，仍找不到则 `--punc-model none`——不出标点）。
         """
         def _s(msg):
             if cb:
@@ -711,19 +808,31 @@ class CrispWhisperEngine:
             )
         self._exe = exe
 
-        model_path = Path(model_path) if model_path else (_DEFAULT_CRISPASR_DIR / _DEFAULT_MODEL_NAME)
+        model_path = Path(model_path)
         if not model_path.exists():
-            raise FileNotFoundError(
-                f"找不到 Whisper 模型：{model_path}\n"
-                f"请放入 {_DEFAULT_MODEL_NAME}（OpenAI Whisper Base GGML）。"
-            )
+            raise FileNotFoundError(f"找不到模型文件：{model_path}")
         self._model_path = model_path
         self._device_id  = int(device_id)
         self._gpu_backend = gpu_backend or None
         self._threads    = int(cpu_threads) if cpu_threads and cpu_threads > 0 \
             else _default_threads()
-        # 后端：显式指定优先，否则依模型文件名自动推断
+        # 后端：显式指定优先，否则依模型文件名自动推断；只接受本工具支持的几种
         self._backend    = backend or _infer_backend(model_path)
+        if self._backend not in _SUPPORTED_BACKENDS:
+            raise ValueError(
+                f"不支持的 CrispASR 后端：{self._backend}"
+                f"（支持：{', '.join(sorted(_SUPPORTED_BACKENDS))}）")
+
+        # ── FireRedASR2：标点恢复模型（FireRedPunc）────────────────────────
+        self._punc_path = None
+        if self._backend == "firered-asr":
+            pp = (Path(punc_path) if punc_path
+                  else _find_firered_punc(_DEFAULT_OV_MODEL_DIR, crispasr_dir))
+            if pp and pp.exists():
+                self._punc_path = pp
+                _s(f"FireRedPunc 标点模型就绪（{pp.name}）")
+            else:
+                _s("未找到 FireRedPunc 标点模型 → 本次输出不带标点")
 
         # ── 检测 FA 对齐器 GGUF（有则默认启用）──────────────────────────
         #   先判断这颗模型能不能用对齐器（见 _FA_INCOMPATIBLE 的说明）；不能用
@@ -742,6 +851,11 @@ class CrispWhisperEngine:
             self._fa       = True
             _s(f"FA 对齐器就绪（{ap.name}）")
         else:
+            if self._backend == "firered-asr":
+                raise FileNotFoundError(
+                    "FireRedASR2-AED 需要时间轴对齐器才能产生字级时间轴，但找不到"
+                    f" qwen3 ForcedAligner GGUF（已搜索 {_DEFAULT_OV_MODEL_DIR}、"
+                    f"{crispasr_dir}）。请回模型页重新加载以自动下载对齐器。")
             self._aligner_path = None
             self._fa_bin   = None
             self.use_aligner = False
@@ -753,6 +867,13 @@ class CrispWhisperEngine:
         _gpu_tag = (self._gpu_backend or "cpu").upper()
         _s(f"就绪（CrispASR / {_gpu_tag} / {self._backend}  {model_path.name}{_fa_tag}）")
 
+    # ══ FireRedASR2 专用参数（文件转录与常驻 server 同口径）═════════════════
+    def _firered_args(self) -> list[str]:
+        """firered-asr 后端的固定参数：显式切片、关 LID 探测、显式标点模型。"""
+        cmd = list(_FIRERED_CHUNK_ARGS) + ["--lid-backend", "off"]
+        cmd += ["--punc-model", _cli(self._punc_path) if self._punc_path else "none"]
+        return cmd
+
     # ══ 实时分段：常驻 --server（免每段重新加载模型）════════════════════
 
     def _server_argv(self) -> list[str]:
@@ -763,20 +884,16 @@ class CrispWhisperEngine:
         与文件转录那条命令保持同一套速度/质量取舍。
         """
         cmd = [_cli(self._exe), "-m", _cli(self._model_path)]
-        if self._backend and self._backend != "whisper":
-            cmd += ["--backend", self._backend]
-            # qwen3 后端的 LID 模型：显式指到本地 whisper ggml，免联网下载
-            # （详见 _build_cmd 同一位置的说明）。cohere_v2 的语言检测是模型
-            # 原生能力，不吃 --lid-model——与 _build_cmd 同口径排除。
-            lid = (_lid_model_path(self._exe.parent)
-                   if self._exe and self._backend != "cohere_v2" else None)
-            if lid:
-                cmd += ["--lid-model", _cli(lid)]
+        # 本工具支持的模型皆非 whisper 架构 → 必须显式指定 --backend，crispasr 才用对
+        # 解码路径（省略时走默认的 whisper 主路径，与这些模型不符）。
+        cmd += ["--backend", self._backend]
         if self._gpu_backend:
             cmd += ["--gpu-backend", self._gpu_backend, "-dev", str(self._device_id)]
         else:
             cmd += ["-ng"]
         cmd += ["-t", str(self._threads), "-fa", "-nf", "-bo", "1"]
+        if self._backend == "firered-asr":
+            cmd += self._firered_args()
         return cmd
 
     def _ensure_server(self, timeout: float | None = None) -> "_CrispServer | None":
@@ -817,23 +934,31 @@ class CrispWhisperEngine:
         """单段音频 → 文字（录音页实时出字；不产字幕文件、不做字级对齐）。
 
         ── 为什么改走常驻服务（2026-11 实测，GTX 1660 SUPER / 核心 0.8.54）──
-        旧路径每段 spawn 一次 crispasr.exe，模型每次都重新上显存：whisper base
-        固定开销 ≈0.6s、qwen3 Q8 ≈2.35s，占实时出字延迟 ~90%。`--server`
+        旧路径每段 spawn 一次 crispasr.exe，模型每次都重新上显存：qwen3 Q8
+        固定开销 ≈2.35s，占实时出字延迟 ~90%。`--server`
         只加载一次模型，同样的 2s 音频单段实测 0.17–0.23s。
         服务起不来（旧核心无 --server／显存不足）时自动退回一次性 spawn，
         行为与改动前一致，不会因为常驻失败而丢字。
         """
+        def _polish(segs):
+            """FireRedASR2：英文全大写 → 常规大小写、CJK 旁半角标点 → 全角。"""
+            if self._backend != "firered-asr":
+                return segs
+            for s in segs:
+                s["text"] = _firered_polish(s.get("text", ""))
+            return [s for s in segs if s.get("text")]
+
         srv = self._ensure_server()
         if srv is not None:
             try:
                 obj = srv.transcribe_file(audio_path, {
-                    # 语言名 → whisper 语言代码（含后端能力过滤，见 _lang_code）；
+                    # 语言名 → crispasr 语言代码（含后端能力过滤，见 _lang_code）；
                     # None = 自动检测（沿用服务端设置）
                     "language": self._lang_code(language),
                     "prompt": ((context or "").strip()[:500] or None),
                     "response_format": "verbose_json",
                 })
-                segs = _realtime_segments_from_api(obj)
+                segs = _polish(_realtime_segments_from_api(obj))
                 return TranscribeResult(
                     segments_rich=segs,
                     diag=None if segs else "未识别到语音内容。")
@@ -846,7 +971,7 @@ class CrispWhisperEngine:
                 if bad is not None:
                     bad.stop()
         text = self._realtime_spawn_text(audio_path, language, context)
-        segs = _realtime_segments_from_api({"text": text})
+        segs = _polish(_realtime_segments_from_api({"text": text}))
         return TranscribeResult(segments_rich=segs,
                                 diag=None if segs else "未识别到语音内容。")
 
@@ -908,26 +1033,13 @@ class CrispWhisperEngine:
             _cli(self._exe),
             "-m", _cli(self._model_path),
         ]
-        # 非 whisper 架构（Qwen3-ASR 等）需显式指定后端，crispasr 才用对解码路径。
-        # whisper 平时**不传**：省略 --backend 时 crispasr 走 legacy whisper 主路径，
-        # 功能最全且 -pp 有真实进度行。但该路径没接线 CTC 对齐器——-am/-falign 被
-        # 静默忽略（0.8.44/0.8.48/0.8.49 实测输出逐字节相同）；因此仅在挂 FA 时才
-        # 显式 --backend whisper 路由进统一 dispatch，对齐器才会生效（代价：统一
-        # 路径不出 progress 行，进度改由 _run_streaming 走行活跃度模拟，与 qwen3
-        # 同款；实测 0.8.44 起统一路径支持 --backend whisper）。
-        unified_whisper = (self._backend == "whisper" and word_level
-                           and self.use_aligner and bool(self._aligner_path))
-        if self._backend:
-            if self._backend != "whisper" or unified_whisper:
-                cmd += ["--backend", self._backend]
-            if self._backend not in ("whisper", "cohere_v2"):
-                # qwen3 后端默认要用 ggml-tiny.bin 做 LID（语言识别）；找不到时
-                # crispasr 会自己联网下载，网络不通就干等 ~44 秒才继续（0.8.38/0.8.42
-                # 实测）。这里显式指到本地的 whisper ggml（base 已随包），彻底免下载。
-                # cohere_v2 语言检测是模型原生能力（probe），无需外部 LID 模型。
-                lid = _lid_model_path(self._exe.parent) if self._exe else None
-                if lid:
-                    cmd += ["--lid-model", _cli(lid)]
+        # 本工具支持的模型皆非 whisper 架构 → 必须显式指定 --backend，crispasr 才用对
+        # 解码路径（省略时走默认的 whisper 主路径，与这些模型不符）。统一 dispatch
+        # 路径（--backend）不出 progress 行，进度由 _run_streaming 以行活跃度模拟。
+        # 语言检测（LID）交给 crispasr 自己：现行核心经 qwen3 模型输出直接判定语言
+        # （0.8.58 实测 `detected 'zh' via model output`，auto_download=false、不下载
+        # 任何模型），cohere_v2 则是模型原生 probe——本工具不再挂 --lid-model。
+        cmd += ["--backend", self._backend]
         # 加速版本：Vulkan／CUDA 走 --gpu-backend + 设备 id；CPU 版挂 -ng
         # （CPU 版核心没有 ggml-vulkan/cuda DLL，硬给 --gpu-backend 会启动失败）
         if self._gpu_backend:
@@ -942,36 +1054,35 @@ class CrispWhisperEngine:
             "-np",                        # 不印多余消息
         ]
         lang_code = self._lang_code(language)
-        if word_level:
+        is_firered = self._backend == "firered-asr"
+        if is_firered:
+            # FireRedASR2 走 JSON（-ojf）：分段 text 带标点、words 带对齐器时间戳
+            # （见 _FIRERED_CHUNK_ARGS 的说明）。解码期间没有输出，进度由
+            # _run_streaming 按音频时长估算。
+            cmd += ["-ojf"] if word_level else ["-otxt"]
+            cmd += self._firered_args()
+        elif word_level:
             # -ml 1 → 每段一字（字符级时间轴），等价于 FA 的字级输出
             # -pp → 打印「progress = NN% (x/N slices)」，供流式解析驱动进度条
             cmd += ["-osrt", "-ml", "1", "-pp"]
-            # -sow：whisper 按「词」而非 BPE token 切段。-ml 1 原本按 token 切，长词
-            # 会被拆成 "incom" "preh" "ensible"，且段文字被裁掉词首空白，分行器无从
-            # 还原词界（拼成 "incom preh ensible"）。但 legacy 主路径对不以空白分词
-            # 的语言（中文等）挂 -sow 会把整句并成一段、丢掉字级时间轴，故只在语言
-            # 明确为空白分词语言时挂；FA（统一 dispatch）路径的切段由对齐器决定，
-            # 中英文实测都安全，一律挂（顺带消除对齐器在中文 token 前补的空白）。
-            if self._backend == "whisper" and (unified_whisper
-                                               or lang_code in _SPACE_DELIMITED):
-                cmd += ["-sow"]
         else:
             cmd += ["-otxt"]
 
         if lang_code:
             cmd += ["-l", lang_code]
 
-        # 识别提示（hint）→ --prompt 初始提示（whisper.cpp 语义：偏置解码的
-        # 用词与风格）。whisper 后端原生支持；qwen3 后端实测接受该标志、不
-        # 回显提示内容（2026-10 本地 0.8.4x 验证），故两后端统一传递。
+        # 识别提示（hint）→ --prompt 初始提示（偏置解码的用词与风格；crispasr 的
+        # 通用标志）。qwen3 系后端实测接受该标志、不回显提示内容（2026-10 本地
+        # 0.8.4x 验证）。crispasr 的 --context/--prompt 只接到 qwen3 等后端，
+        # firered-asr 不在其列，不传。
         # 截断到 500 字：提示最多占 n_text_ctx/2，过长会挤掉正文上下文。
-        if context:
+        if context and not is_firered:
             cmd += ["--prompt", str(context).strip()[:500]]
 
-        # ── 时间轴对齐（FA）：用 qwen3 ForcedAligner GGUF 覆盖 whisper native 时间戳 ──
+        # ── 时间轴对齐（FA）：用 qwen3 ForcedAligner GGUF 覆盖后端 native 时间戳 ──
         # 仅文件模式（word_level）需要精确字级时间轴；实时模式只取文字故不挂。
         #   -am <gguf>  加载 CTC 对齐器模型
-        #   -falign     强制改用对齐器的字级时间轴（即使 whisper backend 自带）
+        #   -falign     强制改用对齐器的字级时间轴（即使后端自带）
         # 注意：此处 -fa 是 flash-attn、-falign 才是 force-aligner，两者并存不冲突。
         if word_level and self.use_aligner and self._aligner_path:
             cmd += ["-am", _cli(self._aligner_path), "-falign"]
@@ -987,15 +1098,15 @@ class CrispWhisperEngine:
         return cmd
 
     # ══ 流式执行 crispasr.exe，解析 -pp 进度 → 驱动进度条 ═══════════════════
-    def _run_streaming(self, cmd: list[str], progress_cb=None) -> int:
+    def _run_streaming(self, cmd: list[str], progress_cb=None,
+                       audio_secs: float | None = None) -> int:
         """以 Popen 流式读 crispasr 输出，解析「progress = NN%」实时回报进度。
 
-        crispasr（whisper 后端）一次处理整档（内部切 N 个 slice），`-pp` 会输出
-        「crispasr: progress = NN% (x/N slices)」。**qwen3 后端不输出 progress
-        行**（-pp 仅 whisper 后端实现，0.8.38/0.8.42 实测）——此前 qwen3 长档
-        转录进度条恒为 0%，使用者以为卡死、关窗取消（反馈实录）。故这里加
-        「行活跃度」回报：qwen3 路径下每收到一行输出就小幅推进模拟进度
-        （对数逼近 90%，永不触顶），至少让使用者看到「在动」。
+        crispasr 一次处理整档（内部切 N 个 slice）。本工具使用的 qwen3 / cohere_v2
+        后端经 `--backend` 统一路径运行，**不输出 progress 行**（0.8.38/0.8.42
+        实测）——此前 qwen3 长档转录进度条恒为 0%，使用者以为卡死、关窗取消
+        （反馈实录）。故这里加「行活跃度」回报：qwen3 路径下每收到一行输出就
+        小幅推进模拟进度（对数逼近 90%，永不触顶），至少让使用者看到「在动」。
 
         取消支持：cancel_event（threading.Event）置位时终止子进程并抛
         RuntimeError("已取消")——读取循环阻塞在 proc.stdout 上时靠 cancel_watch
@@ -1004,6 +1115,12 @@ class CrispWhisperEngine:
         停滞看门狗：超过 _PROC_STALL_TIMEOUT_SECS 没有任何新输出行 → 视为
         挂死（Vulkan 初始化卡死等），杀掉子进程并抛错，避免永久持有
         self._lock 把整个引擎卡死。
+
+        audio_secs：音频时长（秒），仅 firered-asr 用得到——该后端解码全程零输出
+        （250 秒样本实测 70 秒里只有开头 10 秒有行），固定 180 秒会误杀长音频：
+        看门狗上限按时长放宽（_firered_stall_limit），进度改按「已用时 ÷ 估算
+        总时长」推进（封顶 95%，真实输出到来前不报 100%）。时长未知 → 退回
+        固定 1 小时上限与行活跃度进度。
         """
         import time as _time
         proc = subprocess.Popen(
@@ -1011,14 +1128,23 @@ class CrispWhisperEngine:
             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             bufsize=1, creationflags=_CREATE_NO_WINDOW, startupinfo=_STARTUP_INFO,
         )
+        proc_started = _time.monotonic()
         pat = re.compile(r"progress\s*=\s*(\d+)\s*%")
         tail: list[str] = []      # 末尾输出（崩溃原因诊断用）
         cancel_event = getattr(self, "cancel_event", None)
         is_qwen = (self._backend or "").startswith("qwen3")
-        # 统一 dispatch 的 whisper（挂 FA 时才走，见 _build_cmd）同样不出 progress
-        # 行 → 与 qwen3 共用行活跃度模拟进度。
-        whisper_fa = self.whisper_fa
-        # qwen3 活跃度进度：输出行数 → 模拟百分比（对数逼近 90）
+        is_firered = self._backend == "firered-asr"
+        stall_limit = float(_PROC_STALL_TIMEOUT_SECS)
+        est_total: float | None = None      # firered 估算总耗时（秒）
+        if is_firered:
+            stall_limit = _firered_stall_limit(audio_secs)
+            if audio_secs and audio_secs > 0:
+                est_total = (audio_secs * max(self._firered_rtf_est(), 1e-3)
+                             + _FIRERED_LOAD_SECS)
+        # 行活跃度进度：输出行数 → 模拟百分比（对数逼近 90）。
+        # qwen3 无 progress 行但每片都印行；firered-asr 只在时长未知时才退回此法
+        # （它的行全在最后才出来，按时长估算才有意义）。
+        sim_progress = is_qwen or (is_firered and est_total is None)
         sim_base = 0
 
         def _cancel_watch():
@@ -1035,7 +1161,7 @@ class CrispWhisperEngine:
                         pass
                     return
                 # 超时未取消：若读取循环长时间无新输出 → 判挂死
-                if _time.monotonic() - last_line_t.v > _PROC_STALL_TIMEOUT_SECS:
+                if _time.monotonic() - last_line_t.v > stall_limit:
                     stall_flag[0] = True
                     try:
                         proc.kill()
@@ -1054,6 +1180,29 @@ class CrispWhisperEngine:
         if cancel_event is not None:
             watcher = threading.Thread(target=_cancel_watch, daemon=True)
             watcher.start()
+
+        # firered-asr 的估算进度：每秒看一次已用时 ÷ 估算总耗时（封顶 95%）。
+        # 解码期间没有别的进度来源；输出行到来后真实收尾很快，不会再回退。
+        ticker = None
+        tick_stop = threading.Event()
+
+        def _firered_tick():
+            last_pct = -1
+            while not tick_stop.wait(1.0):
+                if proc.poll() is not None:
+                    return
+                frac = min(0.95, (_time.monotonic() - proc_started) / est_total)
+                pct = int(frac * 95)
+                if pct != last_pct:
+                    last_pct = pct
+                    try:
+                        progress_cb(pct, 100, f"CrispASR 转录中…（按时长估算 {pct}%）")
+                    except Exception:
+                        tick_stop.set()
+
+        if est_total is not None and progress_cb:
+            ticker = threading.Thread(target=_firered_tick, daemon=True)
+            ticker.start()
         cancelled = False
         try:
             for line in proc.stdout:
@@ -1071,8 +1220,8 @@ class CrispWhisperEngine:
                     p = int(m.group(1))
                     # 上限 99：留「完成」给写档后的最终回报，避免 100% 却还在写字幕
                     progress_cb(min(99, p), 100, f"CrispASR 转录中… {p}%")
-                elif progress_cb and (is_qwen or whisper_fa):
-                    # qwen3／统一 whisper（FA）无真实进度 → 行活跃度近似
+                elif progress_cb and sim_progress:
+                    # 无真实进度的后端 → 行活跃度近似
                     # （每行 +ε，对数逼近 90%）
                     sim_base += 1
                     p = int(90 * (1 - 2.718281828 ** (-sim_base / 40)))
@@ -1091,6 +1240,9 @@ class CrispWhisperEngine:
             # 管道显式关闭：抛异常（含「已取消」）时栈帧被 traceback 引用，proc 不随
             # 作用域结束而回收，读端句柄会一直占到下次垃圾回收。
             proc.stdout.close()
+            tick_stop.set()
+            if ticker is not None:
+                ticker.join(timeout=1.5)
             if watcher is not None:
                 # 收尾：确保 watcher 不挂在未置位的 event 上（正常结束时）
                 cancel_event.set()
@@ -1104,7 +1256,7 @@ class CrispWhisperEngine:
         if stall_flag[0]:
             detail = "　|　".join(tail[-5:]) if tail else "（无输出）"
             raise RuntimeError(
-                f"crispasr.exe 超过 {_PROC_STALL_TIMEOUT_SECS} 秒无任何输出，疑似挂死，已终止。"
+                f"crispasr.exe 超过 {int(stall_limit)} 秒无任何输出，疑似挂死，已终止。"
                 f"最后输出：{detail}\n"
                 "请检查显存是否充足、加速版本是否与显卡匹配，或改用 CPU 推理版本重试。")
         if proc.returncode != 0:
@@ -1113,7 +1265,17 @@ class CrispWhisperEngine:
                 f"crispasr.exe 异常退出（返回码 {proc.returncode}）：{detail}\n"
                 "请检查显存是否充足、加速版本是否与显卡匹配，"
                 "或改用 CPU 推理版本重试。")
+        if is_firered and audio_secs and audio_secs > 0:
+            # 记下实测 RTF，供下一次（批量／切片）的进度估算校准
+            self._firered_rtf = max(0.05, (_time.monotonic() - proc_started) / audio_secs)
         return proc.returncode
+
+    def _firered_rtf_est(self) -> float:
+        """firered-asr 的耗时估算基数（秒／秒音频）：上次实测值加 10% 余量，没有则按加速版本取基线。"""
+        last = getattr(self, "_firered_rtf", None)
+        if last:
+            return float(last) * 1.1
+        return _FIRERED_RTF_GPU if self._gpu_backend else _FIRERED_RTF_CPU
 
     # ══ 文件转录 → SRT（字级时间轴 → 共享分行器，与 Qwen 路径统一）════════
 
@@ -1128,11 +1290,12 @@ class CrispWhisperEngine:
         `_ts_chatllm_to_subtitle_lines` 分行（含孤儿合并）。
 
         说话者分离（diarize）：用与后端无关的外部 ONNX（diar_engine，CPU）取得
-        说话者段落，再依时间把每行字幕指派给对应说话者。whisper/qwen 后端皆适用
-        —— crispasr 单次出字级时间轴 × diar 段落，零额外子程序。需先由上层
-        （webview_backend._ensure_diarization / app.py）把 diar_engine 挂上。
-        context（hint）仅 whisper 后端支持（--prompt 初始提示）；qwen3 后端
-        无对应机制，静默忽略。
+        说话者段落，再依时间把每行字幕指派给对应说话者。qwen3 / cohere_v2 /
+        firered-asr 后端皆适用——crispasr 单次出字级时间轴 × diar 段落，零额外
+        子程序。需先由上层（webview_backend._ensure_diarization / app.py）把
+        diar_engine 挂上。
+        context（hint）经 --prompt 传给 crispasr（见 _build_cmd；firered-asr 无此机制）。
+        FireRedASR2 走 -ojf JSON（带标点原文 + 对齐器时间戳），见 _parse_firered_json。
 
         返回 TranscribeResult（output=字幕路径；None=未产出）。
         """
@@ -1146,31 +1309,57 @@ class CrispWhisperEngine:
         # diar_audio：说话者分离仍用原路径（soundfile 支持 Unicode；临时副本
         # 在转录结束即删，diarization 若再用它会静默失败）。
         diar_audio = audio_path
+        is_firered = self._backend == "firered-asr"
+        firered_items: list[tuple[str, float, float]] = []
+        firered_raw = ""
         with _ascii_workspace(audio_path) as (src, work):
             out_base = work / "crisp_out"
             cmd = self._build_cmd(Path(src), out_base, language,
                                   word_level=True, context=context)
+            # FireRedASR2 解码期间零输出：时长决定看门狗上限与进度估算（取不到也不阻断）
+            audio_secs = _audio_secs(src) if is_firered else None
             with self._lock:
-                self._run_streaming(cmd, progress_cb)
-            srt_tmp = out_base.with_suffix(".srt")
-            if not srt_tmp.exists():
-                return TranscribeResult()
-            raw = srt_tmp.read_text(encoding="utf-8", errors="replace")
+                self._run_streaming(cmd, progress_cb, audio_secs=audio_secs)
+            if is_firered:
+                # FireRedASR2 走 JSON：分段 text（带标点）+ words（对齐器时间戳）
+                js_tmp = out_base.with_suffix(".json")
+                if not js_tmp.exists():
+                    return TranscribeResult()
+                firered_items, firered_raw = _parse_firered_json(
+                    js_tmp.read_text(encoding="utf-8", errors="replace"))
+            else:
+                srt_tmp = out_base.with_suffix(".srt")
+                if not srt_tmp.exists():
+                    return TranscribeResult()
+                raw = srt_tmp.read_text(encoding="utf-8", errors="replace")
 
-        # ── 依后端选对「断句契约」（使用者要求：Qwen 要走 Qwen 逻辑，非 Whisper）──
+        if is_firered:
+            # FireRedASR2：_parse_firered_json 已给出「不带标点的 token + 带标点的
+            # 原文」，与 Qwen 的 FA 路径同一契约（标点只当切点、空白仅分隔拉丁词）。
+            if not firered_items:
+                return TranscribeResult()
+            lines5 = _ts_chatllm_to_subtitle_lines(
+                firered_items, firered_raw, 0.0, None,
+                break_on_space=False, with_words=True,
+            )
+            if not lines5:
+                return TranscribeResult()
+            lines = [(s, e, t, sp) for (s, e, t, sp, _w) in lines5]
+            return self._finish_lines(diar_audio, lines, lines5, diarize, n_speakers,
+                                      progress_cb, out_format, original_path)
+
+        # ── 依后端选对「断句契约」 ──
         #   标点（各后端统一，与 OpenVINO 路径 _split_to_lines 相同、中英文一致）：
-        #     标点只当切行点、不进字幕行。whisper 的标点是独立 token
-        #     （"Americans" "," "ask"）、qwen3／对齐器则粘在词尾（"so," "間："），
-        #     两种都剔出 items、只留 raw_text 当切点——否则独立标点会沦为下一行
-        #     开头（", ask not"）、被空格拼成 "country ."；粘连标点则让分行器错过
-        #     切点（「開放時間：早上…五」+「點。」）。
-        #   Whisper(Breeze)：无标点 → 保留空白语句边界、break_on_space=True 逼近 Qwen。
-        #     挂 FA 时例外：统一 dispatch 路径 token 前的空白只是分词残留（中文实测
-        #     「开| 放| 时|间」），当切点会逐字乱切；该路径改以对齐器的真实停顿切行。
+        #     标点只当切行点、不进字幕行。qwen3／对齐器的标点粘在词尾（"so," "間："），
+        #     cohere_v2 的标点可能是独立 token（"Americans" "," "ask"）；两种都剔出
+        #     items、只留 raw_text 当切点——否则独立标点会沦为下一行开头
+        #     （", ask not"）、被空格拼成 "country ."；粘连标点则让分行器错过切点
+        #     （「開放時間：早上…五」+「點。」）。
+        #   qwen3 系：break_on_space=False——空白仅分隔拉丁词，不切行。
+        #   cohere_v2：break_on_space=True——以空白标记的语句边界视同切点。
         #   _fa_blocked 的内插路径维持原契约（标点随字内插、行首标点移回前行）。
         is_qwen = (self._backend or "").startswith("qwen3")
         fa_blocked = getattr(self, "_fa_blocked", False)
-        whisper_fa = self.whisper_fa
         ts_items, raw_text = _parse_srt_words(raw, drop_punct=(is_qwen or not fa_blocked),
                                               strip_attached=not fa_blocked)
         if not ts_items:
@@ -1185,15 +1374,20 @@ class CrispWhisperEngine:
 
         lines5 = _ts_chatllm_to_subtitle_lines(
             ts_items, raw_text, 0.0, None,
-            break_on_space=(not is_qwen and not whisper_fa), with_words=True,
+            break_on_space=not is_qwen, with_words=True,
         )
         if not lines5:
             return TranscribeResult()
         if fa_blocked:
             lines5 = _fix_leading_punct(lines5)
         lines = [(s, e, t, sp) for (s, e, t, sp, _w) in lines5]
+        return self._finish_lines(diar_audio, lines, lines5, diarize, n_speakers,
+                                  progress_cb, out_format, original_path)
 
-        # 说话者分离（外部 ONNX，与 whisper/qwen 后端无关）：依时间中点指派每行说话者。
+    def _finish_lines(self, diar_audio, lines, lines5, diarize, n_speakers,
+                      progress_cb, out_format, original_path) -> TranscribeResult:
+        """分行之后的共同收尾：说话者分离 → 字级结果 → 写出字幕（各后端共用）。"""
+        # 说话者分离（外部 ONNX，与后端无关）：依时间中点指派每行说话者。
         # diarize 只重新指派 speaker、不增减行，故与 lines5 一一对应 → 可 zip 并回字级。
         if diarize and self.diar_engine is not None and getattr(self.diar_engine, "ready", False):
             lines = self._apply_diarization(diar_audio, lines, n_speakers, progress_cb)
@@ -1378,6 +1572,184 @@ def _strip_edge_punct(t: str) -> str:
     return t[i:j]
 
 
+# ── FireRedASR2 路径：-ojf JSON → 字级时间轴 + 带标点原文 ──────────────────
+# FireRedASR2-AED 以大写英文语料训练 → 输出英文全大写（上游 GGUF 说明注明），
+# 字幕里需还原常规大小写；FireRedPunc 只有 5 个类别（空格／，／。／？／！），
+# 中英混排时中文侧也会落半角 "," "."，紧贴 CJK 的半角逗号／句点统一成全角，
+# 观感与 Qwen 路径一致。
+_CJK_CHAR_RE  = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_EN_WORD_RE   = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+_EN_SENT_END  = frozenset(".!?。！？…")
+_EN_CLAUSE_CONT = frozenset(",，;；、:：")
+# 常见缩略语：全大写才是正常写法，还原大小写时保留（只收无歧义的；IT／HR／ID
+# 这类与普通词撞脸的不收，否则 "IT WORKS" 会保留成 "IT works"）
+_EN_ACRONYMS  = frozenset({
+    "AI", "API", "CEO", "CPU", "CTO", "DNA", "EU", "EXE", "FAQ", "GPU", "HTML",
+    "HTTP", "HTTPS", "LCD", "LED", "NATO", "NASA", "OK", "PC", "PDF", "TV", "UK",
+    "UN", "URL", "USA", "USB",
+})
+_MIN_TOKEN_SPAN_MS = 10
+
+
+def _firered_truecase(text: str, at_start: bool = True) -> str:
+    """英文全大写文本 → 常规大小写（句首与 I 大写，常见缩略语保留，其余小写）。
+
+    at_start：这段文字是否起于句首。切片接缝处起于句中的分段要传 False，否则
+    接缝后第一个词会被当成句首大写（"…TALKING | WORKS OFFLINE" → "Works"）。
+    只在该段文本没有任何小写 ASCII 字母时才需要（即模型确为全大写输出）；
+    调用端据此判定，未来核心若改为混合大小写输出，不会被误改。
+    """
+    def _sub(m: "re.Match[str]") -> str:
+        w = m.group(0)
+        low = w.lower()
+        prev = text[:m.start()].rstrip()
+        if w in _EN_ACRONYMS:                       # 先于句首判定："AI IS" → "AI is"
+            return w
+        if (prev and prev[-1] in _EN_SENT_END) or (not prev and at_start):
+            return low.capitalize()
+        if low == "i" or low.startswith("i'"):
+            return "I" + w[1:].lower()
+        return low
+    return _EN_WORD_RE.sub(_sub, text)
+
+
+def _firered_ends_sentence(text: str) -> bool:
+    """这段文字之后是否起新句（决定下一段的首词算不算句首）。
+
+    只有以「续接类」标点（, ， ; ； 、 : ：）收尾才算句中：下一个切片接着写。
+    没有收尾标点时按新句处理——切点落在语音间隙，绝大多数确实是新句，只是
+    FireRedPunc 没给上一片补句号；若一律当句中，这类片头的 "HELLO" 会变小写。
+    """
+    t = str(text or "").rstrip()
+    return (not t) or t[-1] not in _EN_CLAUSE_CONT
+
+
+def _firered_normalize_punct(text: str) -> str:
+    """FireRedPunc 输出的标点规整。
+
+    ① 紧贴 CJK 字符的半角逗号／句点 → 全角（数字内部的 3.5 不受影响）；
+    ② FireRedPunc 常不补空格（"RECOGNITION,IT WORKS" "GPU.IT"）→ 补一个空格，
+       分行器与英文观感都正常：
+         · , ! ? 后直接跟字母 → 补空格（这三个符号不会出现在词／数字内部）；
+         · . 后直接跟**大写**字母 → 补空格（还原大小写后句首词必为大写；
+           "www.example.com" 这类小写串、小数 "3.5" 不受影响）。
+    须在还原大小写**之后**调用：",it" 在全大写原文里是 ",IT"，无法与缩写区分。
+    """
+    out = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        prev = text[i - 1] if i > 0 else ""
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in ",." and prev and _CJK_CHAR_RE.match(prev):
+            ch = "，" if ch == "," else "。"
+        elif (nxt.isascii() and nxt.isalpha()
+              and (ch in ",!?" or (ch == "." and nxt.isupper()))):
+            out.append(ch)
+            out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _firered_polish(text: str, at_start: bool = True) -> str:
+    """FireRedASR2 文本后处理：英文全大写还原常规大小写 ＋ CJK 旁半角标点转全角。
+
+    文件转录（_parse_firered_json）与实时分段（transcribe_realtime）共用，
+    两条出口观感一致。已是混合大小写的文本不碰大小写（只做标点宽度）。
+    """
+    t = str(text or "")
+    if not any(ch.isascii() and ch.islower() for ch in t):
+        t = _firered_truecase(t, at_start)
+    return _firered_normalize_punct(t)
+
+
+def _firered_fill_missing_ts(items: list[list]) -> None:
+    """就地把没有时间戳的 token 依前后有效邻居线性内插（首尾按每字 0.2 秒外推）。
+
+    items 元素为 [token, start_s|None, end_s|None]。全部缺失时抛 RuntimeError。
+    内插出的每个 token 至少 10ms；邻居时间倒挂时按等长处理，不让内插倒退。
+    """
+    valid = [k for k, it in enumerate(items) if it[1] is not None]
+    if not valid:
+        raise RuntimeError(_FIRERED_NO_TS_MSG)
+    for k, it in enumerate(items):
+        if it[1] is not None:
+            continue
+        prev_v = max((v for v in valid if v < k), default=None)
+        next_v = min((v for v in valid if v > k), default=None)
+        if prev_v is not None and next_v is not None:
+            a = items[prev_v][2]
+            b = max(items[next_v][1], a)
+            step = (b - a) / (next_v - prev_v)
+            it[1], it[2] = a + step * (k - prev_v), a + step * (k - prev_v + 1)
+        elif prev_v is not None:
+            base = items[prev_v][2] + 0.2 * (k - prev_v - 1)
+            it[1], it[2] = base, base + 0.2
+        else:
+            base = items[next_v][1] - 0.2 * (next_v - k)
+            it[1], it[2] = base, base + 0.2
+        it[1] = max(0.0, it[1])
+        it[2] = max(it[1] + _MIN_TOKEN_SPAN_MS / 1000.0, it[2])
+
+
+def _parse_firered_json(json_text: str) -> tuple[list[tuple[str, float, float]], str]:
+    """解析 crispasr -ojf 输出（FireRedASR2 路径）。
+
+    返回 (ts_items, raw_text)：
+        ts_items : [(token, start_s, end_s), ...]——中文单字、英文整词；token 取自
+                   分段 text（英文已还原大小写），与分行器要定位的原文一致
+        raw_text : 各分段 text（含标点）以空格相接；分行器在标点处切行，
+                   英文大小写／中文标点宽度已在此规范化
+    words 的时间戳来自对齐器（offsets 毫秒）；缺失者按邻居内插，全部缺失则报错
+    （没有对齐器就没有可用的字级时间轴）。
+    """
+    try:
+        data = json.loads(json_text)
+    except Exception as e:
+        raise RuntimeError(f"FireRedASR2 输出的 JSON 无法解析：{e}") from e
+    segs = (data or {}).get("transcription") or []
+    rows: list[list] = []
+    raw_parts: list[str] = []
+    sent_start = True       # 跨分段携带：切片接缝落在句中时，下一段首词不算句首
+    for seg in segs:
+        text = str((seg or {}).get("text") or "")
+        if not text.strip():
+            continue
+        text = _firered_polish(text, at_start=sent_start)
+        sent_start = _firered_ends_sentence(text)
+        low = text.lower()
+        pos = 0
+        for w in ((seg or {}).get("words") or []):
+            wt = str((w or {}).get("text") or "")
+            if not wt:
+                continue
+            off = (w or {}).get("offsets") or {}
+            s_ms, e_ms = off.get("from"), off.get("to")
+            if s_ms is None or e_ms is None or s_ms < 0:
+                t0, t1 = (w or {}).get("t0"), (w or {}).get("t1")
+                if t0 is None or t1 is None or t0 < 0:
+                    s_ms = e_ms = None
+                else:
+                    s_ms, e_ms = t0 * 10, t1 * 10
+            j = low.find(wt.lower(), pos)
+            if j >= 0:
+                tok = text[j:j + len(wt)]
+                pos = j + len(wt)
+            else:
+                tok = wt
+            if s_ms is None:
+                rows.append([tok, None, None])
+            else:
+                s = s_ms / 1000.0
+                e = max(e_ms, s_ms + _MIN_TOKEN_SPAN_MS) / 1000.0
+                rows.append([tok, s, e])
+        raw_parts.append(text)
+    if not rows:
+        return [], ""
+    _firered_fill_missing_ts(rows)
+    return [(r[0], float(r[1]), float(r[2])) for r in rows], " ".join(raw_parts)
+
+
 def _parse_srt_words(srt_text: str, drop_punct: bool = False,
                      strip_attached: bool = False
                      ) -> tuple[list[tuple[str, float, float]], str]:
@@ -1385,15 +1757,15 @@ def _parse_srt_words(srt_text: str, drop_punct: bool = False,
 
     返回 (ts_items, raw_text)：
         ts_items : [(char, start_s, end_s), ...]（不含空白项）
-        raw_text : 字符对接，并在 whisper 的「空白语句边界」处保留一个空白，
+        raw_text : 字符对接，并在后端以空白标记的「语句边界」处保留一个空白，
                    供分行器 break_on_space 在语句边界切行。
 
     drop_punct=True：标点字符只保留在 raw_text 当「切点」，**不**进 ts_items ——
     这正是 OpenVINO 路径的契约（items=内容词、标点仅在 raw_text；英文／中文
     统一，见 app._split_to_lines）。crispasr `-ml 1` 会把标点也输出成独立字符段
-    （whisper："Americans" "," "ask"），若放进 items 会让断句器的 raw_text 指标
-    双重前进、标点沦为下一行开头（", ask not"），故需在此剔除。同时把被拆开的
-    数字并回（3 . 5 → 3.5，见 _merge_number_tokens），免得小数点被当切点。
+    （标点为独立 token 的后端："Americans" "," "ask"），若放进 items 会让断句器的
+    raw_text 指标双重前进、标点沦为下一行开头（", ask not"），故需在此剔除。同时
+    把被拆开的数字并回（3 . 5 → 3.5，见 _merge_number_tokens），免得小数点被当切点。
 
     strip_attached=True：标点粘在词尾的 token（qwen3／对齐器："so," "間："）也
     剥掉词首尾标点再进 items；raw_text 仍保留完整 token，切点照常生效。

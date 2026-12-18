@@ -1,7 +1,7 @@
 """subtitle_lines.py — 字级时间轴 → 字幕行（后端无关，全引擎共享）
 
 把「字级 (word, start_sec, end_sec) + ASR 原文」转成字幕行的逻辑集中于此，
-让 OpenVINO / CrispASR(Whisper) 等引擎产出**一致**的字幕断句与
+让 OpenVINO / CrispASR 等引擎产出**一致**的字幕断句与
 时间轴（标点切行 + MAX_CHARS/MAX_WORDS 保护 + 孤儿行合并）。
 
 公开符号：
@@ -407,13 +407,13 @@ def _ts_chatllm_to_subtitle_lines(
     """字级 (word, start_sec, end_sec) + ASR 原文 → 字幕行。
 
     标点切行 + MAX_CHARS/MAX_WORDS 保护；word_list 直接取自字级时间轴，
-    与时间 1:1 对应，后端无关（chatllm FA / Whisper 字级皆适用）。
+    与时间 1:1 对应，后端无关（chatllm FA / CrispASR 字级皆适用）。
 
     参数：
         ts_items: list[tuple[str, float, float]]  → (word, start_sec, end_sec)
         break_on_space: True 时把 raw_text 的「空白」也当切点。
-            用于 Whisper（无标点，但以空白标记语句边界）→ 等同 Qwen 在标点切，
-            逼近 Qwen 断句质量。Qwen/chatllm 路径维持 False（空白仅分隔拉丁词）。
+            用于以后端空白标记语句边界的路径（如 CrispASR 的 Cohere 后端）→ 等同
+            Qwen 在标点切。Qwen/chatllm 路径维持 False（空白仅分隔拉丁词）。
         with_words: True 时每行多带一个 ``words`` 字级清单（卡拉OK逐字高亮用），
             返回 5-tuple ``(start, end, text, spk, words)``；
             ``words = [{"start": 秒, "end": 秒, "text": 显示字}, ...]``。
@@ -514,7 +514,7 @@ def _ts_chatllm_to_subtitle_lines(
     for wi in range(n):
         word = word_list[wi]
 
-        # 在 raw_text 中前进到 word 位置；遇到标点（或 whisper 空白）→ 先切行
+        # 在 raw_text 中前进到 word 位置；遇到标点（或 break_on_space 下的空白）→ 先切行
         hit_punct = False
         while ri < len(raw_text):
             c = raw_text[ri]
@@ -522,7 +522,7 @@ def _ts_chatllm_to_subtitle_lines(
                 hit_punct = True; ri += 1; continue
             if c == " ":
                 if break_on_space:
-                    hit_punct = True   # whisper：空白＝语句边界，视同切点
+                    hit_punct = True   # 空白＝语句边界，视同切点
                 ri += 1; continue
             break
 

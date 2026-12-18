@@ -114,7 +114,7 @@ class TestTsToSubtitleLines(unittest.TestCase):
             self.assertLessEqual(len(txt.replace(" ", "")), MAX_CHARS)
 
     def test_latin_words_join_with_space(self):
-        # whisper 契约（break_on_space=True）：空白＝语句边界 → 逐词切行
+        # 空白切行契约（break_on_space=True）：空白＝语句边界 → 逐词切行
         items = [("Hello", 0.0, 0.3), ("world", 0.3, 0.6)]
         out = _ts_chatllm_to_subtitle_lines(items, "Hello world", 0.0, None,
                                             break_on_space=True)

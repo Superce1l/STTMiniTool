@@ -69,11 +69,11 @@ class _StartFailServer(_FakeServer):
         raise RuntimeError("这份核心不带 --server")
 
 
-def _engine() -> crisp_engine.CrispWhisperEngine:
-    eng = crisp_engine.CrispWhisperEngine()
+def _engine() -> crisp_engine.CrispAsrEngine:
+    eng = crisp_engine.CrispAsrEngine()
     eng._exe = Path("C:/nonexistent/crispasr.exe")
-    eng._model_path = Path("C:/nonexistent/ggml-base.bin")
-    eng._backend = "whisper"
+    eng._model_path = Path("C:/nonexistent/qwen3-asr-1.7b-q8_0.gguf")
+    eng._backend = "qwen3-1.7b"
     eng._gpu_backend = "vulkan"
     eng._device_id = 0
     eng._threads = 4
@@ -109,7 +109,7 @@ class TestTranscribeRealtime(unittest.TestCase):
                                           context="人名、术语")
             call = eng._srv.calls[0]
         self.assertEqual([s["text"] for s in res.segments_rich], ["你好。", "世界"])
-        self.assertEqual(call["language"], "zh")            # 语言名 → whisper 代码
+        self.assertEqual(call["language"], "zh")            # 语言名 → crispasr 语言代码
         self.assertEqual(call["prompt"], "人名、术语")
         self.assertEqual(call["response_format"], "verbose_json")
 
@@ -214,7 +214,7 @@ class TestRealtimeOrchestration(unittest.TestCase):
         core.SETTINGS_FILE = Path(tempfile.mkdtemp()) / "settings.json"
         core.SETTINGS_FILE.write_text("{}", encoding="utf-8")
         self.be = WebBackend()
-        self.be._active_label = ("CrispASR", "Whisper Base")
+        self.be._active_label = ("CrispASR", "Qwen3-ASR-1.7B Q8 (CRISPASR)")
         self.audio = self.d.parent / "recording.webm"
         self.audio.write_bytes(b"RIFF....WAVE")
         # 非实时路径（本文件只有一个用例）用 wav：webm 属视频扩展名，会先走

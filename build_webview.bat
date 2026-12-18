@@ -23,7 +23,7 @@ REM    LATEST GitHub release by downloader.download_crispasr_core(), so
 REM    users always run a current core instead of a copy frozen at build
 REM    time (bundling 0.8.53 while 0.8.54 was out produced "version
 REM    mismatch" re-downloads). Nothing from crispasr\ is copied here.
-REM    Models (whisper / qwen3-asr / forced-aligner gguf) live in the
+REM    Models (qwen3-asr / cohere / firered-asr2 / forced-aligner gguf) live in the
 REM    model directory and are downloaded on demand - they are NOT shipped
 REM    in the zip either.
 REM

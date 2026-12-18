@@ -9,12 +9,53 @@
 """
 from __future__ import annotations
 
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 
 # WebView 版独立版本字符串（与 __version__ 同值）。
 # 显示于 WebView 设置页的版本徽章；保留常数名是为了不动既有引用
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
+
+# ── 2.5.2 更新汇总（新模型 FireRedASR2-AED + 移除 OpenAI Whisper 系列）──────
+#   模型：新增 FireRedASR2-AED（FireRedTeam，1.1B，Apache-2.0）三个下载选项
+#         （Q4／Q8／F16），crispasr --backend firered-asr，需核心 0.8.58+（加载
+#         时自动升级）。普通话／英语／20+ 中文方言与中英混说，Mandarin CER
+#         3.05%（官方评测优于 Qwen3-ASR-1.7B 的 3.76%）。GGUF 取自
+#         cstr/firered-asr2-aed-GGUF，SHA256 清单同步 3 个条目。与 Qwen／Cohere
+#         路径的差异都已在引擎里处理：
+#         · 原生不出标点 → 自动下载 FireRedPunc（Q8，约 104 MB）并显式传
+#           --punc-model（不指定时 crispasr 自己联网拉档，失败要等三路超时）；
+#           英文全大写输出还原常规大小写（句首／I 大写、常见缩略语保留，句首
+#           状态跨切片携带）；紧贴 CJK 的半角标点转全角，标点后缺的空格补上。
+#         · 原生不输出 token 时间戳（0.8.58 实测 t0=-1）→ 强制挂 qwen3
+#           ForcedAligner（该系模型下对齐器不可关闭，缺档在加载时明确报错）。
+#         · 解码期间零输出（250s 样本 70s 里只有开头 10s 有行；qwen3 每片都印
+#           行）→ 无输出看门狗上限按音频时长放宽（max(180, 3×时长+120)，时长
+#           未知给 1 小时），进度改按时长估算（封顶 95%，用上次实测 RTF 校准）。
+#         切片：显式 -ck 30 --chunk-overlap 0 --lcs-dedup off——默认 3s 重叠 +
+#         LCS 去重会在接缝留下重复短语（63s 样本多出 35 个重复 token），零重叠
+#         时切点由核心落在窗尾安静处。输出走 -ojf JSON（分段 text 带标点、
+#         words 带对齐器时间戳；-osrt -ml 1 的 SRT 不带标点）。语言选择与识别
+#         提示对它无效。实测（GTX 1660 SUPER / CUDA）：文件约 0.28× 实时（250s
+#         → 70s，约为 Qwen3-1.7B Q4 的两倍耗时）；常驻 server 1s 段 0.34s、5s
+#         段 1.8s。FireRedASR2-LLM（8B）CrispASR 未实现，文件名含 llm 明确报错。
+#   模型：移除 OpenAI Whisper 系列（Base／Small／Medium／Large／Large Turbo）
+#         及其专用分支（--lid-model、-sow、whisper_fa）。settings 里残留的
+#         Whisper 选择在启动时改选 Qwen3-ASR-1.7B（量化沿用 crisp_qwen_quant，
+#         没有则 Q4）并清掉 whisper_size；已下载的 ggml-*.bin 不自动删除。
+#         --profile 去掉 whisper（回参数错误）；无法识别的模型文件一律
+#         ValueError，不再落到 whisper 主路径。
+#   审查：FireRedPunc Q8 档只有 108 MB，通用 100 MB 下限会放行下到一半的残档
+#         → 专用下限；引擎自动查找跳过残档与 imatrix 附件、优先 q8_0。字级时间
+#         轴内插在邻居时间倒挂时不倒退。标点模型下载失败在状态栏给出提示。
+#         录音页实时延迟提示按模型区分（FireRedASR2 比 Qwen3 慢）。
+#   测试：341 → 361 例（看门狗分支用「印一行后沉默」的真实子进程验证、句首
+#         状态跨切片、残档判定、FireRed 参数口径、JSON 解析与看门狗上限；上一版
+#         删掉的「只认根目录」用例改挂到 qwen3 恢复）。实机：FireRedASR2 文件
+#         转录（zh／en／250s／740s）与实时分段（常驻 server、一次性 spawn）均已
+#         实测；冻结包（onedir／onefile，核心 0.8.60）的命令行与窗口实例均已实测，
+#         范围见 docs/release-notes-v2.5.2.md。未实测 Vulkan／CPU 核心上的
+#         FireRedASR2、覆盖安装升级、真实麦克风设备。
 
 # ── 2.5.1 更新汇总（代码审查修复 + 字体内置 + 实机测试修复）─────────────
 #   下载：未下完的内容只落 .part，长度与哈希都通过才原子替换成正式文件。旧实现

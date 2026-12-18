@@ -86,13 +86,14 @@ def _cpu_model_name(probe_desc: str | None = None, registry: str | None = None) 
 
 # ── 模型目录（拆分为 model_catalog.py；此处兼容再导出全部符号）────────
 # tests/ 与 cli_mode 仍从 webview_backend 导入 _MODEL_CATALOG 等。
-from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _WHISPER_SIZES,
-                           _WHISPER_LABEL_BY_SIZE, _MODEL_CATALOG,
+from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _MODEL_CATALOG,
                            _QWEN_CASR_QUANT_LABEL, _QWEN_JA_CASR_QUANT_LABEL,
                            _COHERE2_QUANT_LABEL, _COHERE2_NANO_QUANT_LABEL,
-                           _WHISPER_MODEL_NOTES, _MODEL_NOTES, _sanitize_tag,
+                           _FIRERED2_QUANT_LABEL,
+                           _MODEL_NOTES, _sanitize_tag,
                            _QWEN_CASR_MODELS, _QWEN_CASR_NOTE, _qwen_casr_dl,
                            _COHERE_CASR_MODELS, _COHERE_CASR_NOTE, _cohere2_dl,
+                           _FIRERED_CASR_MODELS, _FIRERED_CASR_NOTE, _firered2_dl,
                            _COMMON_LANGS)
 
 # ── 长音频 FFmpeg 切片转录（纯函数层拆分为 slicing.py）────────────────
@@ -100,7 +101,7 @@ from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _WHISPER_SIZES,
 # 本模块保留调度层（_transcribe_sliced）并兼容再导出，tests/ 不受影响。
 #
 # 说话者分离是「与后端无关的外部 ONNX」(diarize.py / DiarizationEngine)：
-# OpenVINO 与 CRISPASR(whisper/qwen) 皆支持——前者 process_file 内置 use_diar 分支，
+# OpenVINO 与 CRISPASR(Qwen/Cohere) 皆支持——前者 process_file 内置 use_diar 分支，
 # 后者由 crisp_engine._apply_diarization 依时间指派。diar_engine 由 _ensure_diarization 挂上。
 from slicing import (_SLICE_THRESHOLD_SECS, _SLICE_WINDOW_SECS,
                      _SLICE_OVERLAP_SECS, _SLICE_MEM_BUDGET_FRAC,
@@ -110,10 +111,6 @@ from slicing import (_SLICE_THRESHOLD_SECS, _SLICE_WINDOW_SECS,
                      _SPK_MATCH_SIM, _match_speaker, _srt_ts_to_sec,
                      _parse_srt, parse_srt_to_segments, _rich_to_segments)
 
-
-# 说话者分离是「与后端无关的外部 ONNX」(diarize.py / DiarizationEngine)：
-# OpenVINO 与 CRISPASR(whisper/qwen) 皆支持——前者 process_file 内置 use_diar 分支，
-# 后者由 crisp_engine._apply_diarization 依时间指派。diar_engine 由 _ensure_diarization 挂上。
 
 # 跨片说话者匹配阈值 _SPK_MATCH_SIM / _match_speaker：见 slicing.py（兼容再导出）。
 
@@ -166,6 +163,7 @@ class WebBackend(TranscribeService):
         self._purge_stale_spool()
         self._restore_queue()
         self._seed_defaults()            # 首次启动（无 backend）→ 种子默认模型
+        self._migrate_legacy_settings()  # 旧版残留（Whisper 选择）→ 改选现行模型
         self._apply_runtime_prefs()      # 启动即套用持久化偏好（VAD/简繁/镜像/格式）
 
     # ── 首次启动默认：1.7B Qwen on CRISPASR Q4（多数机器跑得动）─────────────
@@ -180,6 +178,35 @@ class WebBackend(TranscribeService):
             return                       # 既有设置 → 不覆盖
         self.settings.update({"backend": "crispasr", "crisp_model": "qwen3",
                               "crisp_qwen_quant": "q4"})
+
+    # ── 旧版设置迁移：OpenAI Whisper 系列已移除 ──────────────────────────────
+    def _migrate_legacy_settings(self):
+        """settings.json 里残留的 Whisper 选择 → 改选 Qwen3-ASR-1.7B（CRISPASR）。
+
+        v2.5.1 之前可选 OpenAI Whisper（crisp_model="whisper" + whisper_size），该
+        系列已移除。仍停在 Whisper 的使用者下次启动时改选 Qwen3（量化沿用已有的
+        crisp_qwen_quant，没有则 Q4——与首启默认一致），并清掉 whisper_size 键。
+        """
+        s = self.settings.read()
+        if "whisper_size" in s:
+            self.settings.remove("whisper_size")
+        if (s.get("backend") == "crispasr"
+                and s.get("crisp_model") != self._crisp_model(s)):
+            patch = {"crisp_model": "qwen3"}
+            if s.get("crisp_qwen_quant") not in ("q4", "q8", "f16"):
+                patch["crisp_qwen_quant"] = "q4"
+            self.settings.update(patch)
+
+    @staticmethod
+    def _crisp_model(s: dict) -> str:
+        """settings → 规范化的 CrispASR 模型键（qwen3 / qwen3-ja / cohere2 / cohere2-nano / firered2）。
+
+        缺省或旧版残留值（如已移除的 "whisper"）一律回 "qwen3"。
+        """
+        cm = s.get("crisp_model", "qwen3")
+        known = (cm in _QWEN_CASR_MODELS or cm in _COHERE_CASR_MODELS
+                 or cm in _FIRERED_CASR_MODELS)
+        return cm if known else "qwen3"
 
     # ── 事件推送 ────────────────────────────────────────────
     def _emit(self, event: str, payload: dict):
@@ -367,19 +394,21 @@ class WebBackend(TranscribeService):
         self.engine = eng
 
     def _load_crispasr(self):
-        from crisp_engine import CrispWhisperEngine
+        from crisp_engine import CrispAsrEngine
         from downloader import (quick_check_crispasr, download_crispasr_core,
-                                quick_check_whisper_ggml, download_whisper_ggml,
-                                whisper_ggml_filename,
                                 find_aligner_gguf, download_aligner_gguf,
                                 aligner_gguf_filename, crispasr_gpu_backend,
-                                crispasr_core_issue)
+                                crispasr_core_issue,
+                                quick_check_firered_punc, download_firered_punc,
+                                firered_punc_filename)
         s = self._settings_raw()
         crispasr_dir = self._crispasr_dir()
         model_dir = self._model_dir()      # 用户模型一律放模型目录（含 FA 对齐器）
-        crisp_model = s.get("crisp_model", "whisper")    # whisper / qwen3 / qwen3-ja
-        quant = s.get("crisp_quant", "q5")
-        fa_enabled = bool(s.get("crisp_fa", True))
+        crisp_model = self._crisp_model(s)   # qwen3 / qwen3-ja / cohere2 / cohere2-nano / firered2
+        is_firered = crisp_model in _FIRERED_CASR_MODELS
+        # FireRedASR2 的字级时间轴只能来自对齐器（后端原生不输出 token 时间戳，
+        # 0.8.58 实测 t0=-1），故对该系模型强制启用 FA；其余模型依设置。
+        fa_enabled = bool(s.get("crisp_fa", True)) or is_firered
         fa_quant = s.get("crisp_fa_quant", "q5")
         variant = self._crisp_variant()                  # 加速版本（vulkan/cuda…）
 
@@ -410,22 +439,18 @@ class WebBackend(TranscribeService):
             qquant = s.get("crisp_cohere_quant", "q8")
             gguf_label = (f"Cohere Transcribe{_COHERE_CASR_NOTE.get(crisp_model, '')} "
                           f"{qquant.upper()} GGUF")
-        if crisp_model in _QWEN_CASR_MODELS or crisp_model in _COHERE_CASR_MODELS:
-            model_path = model_dir / fname_fn(qquant)
-            if not check_fn(model_dir, qquant):
-                self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
-                self._st(f"下载 {gguf_label}…")
-                download_fn(model_dir, qquant, progress_cb=self._dl_progress)
         else:
-            # OpenAI Whisper 官方 GGML（ggerganov/whisper.cpp）：whisper 后端原生支持。
-            # 尺寸（base/small/medium/large/turbo）由 whisper_size 决定，缺文件自动下载。
-            size = s.get("whisper_size", "base")
-            model_path = crispasr_dir / whisper_ggml_filename(size)
-            if not quick_check_whisper_ggml(crispasr_dir, size):
-                self._log_missing(f"Whisper（{size}）GGML", crispasr_dir,
-                                  [whisper_ggml_filename(size)])
-                self._st(f"下载 OpenAI Whisper（{size}）模型…")
-                download_whisper_ggml(crispasr_dir, size, progress_cb=self._dl_progress)
+            # FireRedASR2-AED GGUF（cstr/firered-asr2-aed-GGUF；crisp_engine 依文件名含
+            # "firered" 推断 --backend firered-asr，需核心 0.8.58+）。Q4/Q8/F16 三档。
+            fname_fn, check_fn, download_fn = _firered2_dl(crisp_model)
+            qquant = s.get("crisp_firered_quant", "q4")
+            gguf_label = (f"FireRedASR2-AED{_FIRERED_CASR_NOTE.get(crisp_model, '')} "
+                          f"{qquant.upper()} GGUF")
+        model_path = model_dir / fname_fn(qquant)
+        if not check_fn(model_dir, qquant):
+            self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
+            self._st(f"下载 {gguf_label}…")
+            download_fn(model_dir, qquant, progress_cb=self._dl_progress)
         aligner_path = None
         if fa_enabled:
             # 对齐器 GGUF 与其它模型同置模型目录：crispasr/ 核心目录在换加速版本／
@@ -438,12 +463,26 @@ class WebBackend(TranscribeService):
                     download_aligner_gguf(model_dir, fa_quant, progress_cb=self._dl_progress)
                     aligner_path = model_dir / aligner_gguf_filename(fa_quant)
                 except Exception:
-                    aligner_path = None       # 退回 Whisper 自带时间轴
-        eng = CrispWhisperEngine()
+                    aligner_path = None       # 退回后端自带时间轴（FireRed 会在 load 报错）
+        # FireRedASR2 专用：FireRedPunc 标点模型（约 104 MB，与对齐器同置模型目录）。
+        # 缺档就按需下载；下载失败则不传（引擎改用 --punc-model none，仍可转录）。
+        punc_path = None
+        if is_firered:
+            if not quick_check_firered_punc(model_dir):
+                try:
+                    self._st("下载 FireRedPunc 标点模型（约 104 MB）…")
+                    download_firered_punc(model_dir, progress_cb=self._dl_progress)
+                except Exception:
+                    traceback.print_exc()
+                    self._st("FireRedPunc 标点模型下载失败 → 本次输出不带标点（仅按长度断行）")
+            if quick_check_firered_punc(model_dir):
+                punc_path = model_dir / firered_punc_filename()
+        eng = CrispAsrEngine()
         eng.load(model_path=model_path, crispasr_dir=crispasr_dir,
                  device_id=self._vk_device_id(s), cb=self._st, aligner_path=aligner_path,
                  gpu_backend=crispasr_gpu_backend(variant),
-                 cpu_threads=int(s.get("cpu_threads", 0) or 0))
+                 cpu_threads=int(s.get("cpu_threads", 0) or 0),
+                 punc_path=punc_path)
         self.engine = eng
 
     # ── 状态 ────────────────────────────────────────────────
@@ -485,11 +524,11 @@ class WebBackend(TranscribeService):
         """目前持久化选择的『那一个』模型文件是否已下载。
 
         决定两件事：① 启动时是否自动加载（present→直接载；缺→不自动下载，等
-        使用者在模型页选好、按「下载并加载」才触发，让老手能先改选 Whisper 等）；
+        使用者在模型页选好、按「下载并加载」才触发，让老手能先改选其它模型）；
         ② 前端开始页（present→语音转文字；缺→模型页）。
         """
         try:
-            from downloader import (quick_check, quick_check_1p7b, quick_check_whisper_ggml,
+            from downloader import (quick_check, quick_check_1p7b,
                                     quick_check_crispasr)
             s = self._settings_raw()
             be = s.get("backend", "openvino")
@@ -502,15 +541,7 @@ class WebBackend(TranscribeService):
                 if not quick_check_crispasr(cd):
                     # 核心 exe 缺（不再随包附带，首次使用／换加速版本时才下载）→ 未就绪
                     return False
-                cm = s.get("crisp_model", "whisper")
-                if cm in _QWEN_CASR_MODELS:
-                    _, check_fn, _ = _qwen_casr_dl(cm)
-                    return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
-                if cm in _COHERE_CASR_MODELS:
-                    from downloader import quick_check_cohere2_gguf
-                    return quick_check_cohere2_gguf(model_dir, cm,
-                                                    s.get("crisp_cohere_quant", "q8"))
-                return quick_check_whisper_ggml(cd, s.get("whisper_size", "base"))
+                return self._crisp_model_present(s, model_dir)
         except Exception:
             traceback.print_exc()
         return False
@@ -522,7 +553,7 @@ class WebBackend(TranscribeService):
         「任意一项」而非目前 settings 里选定的。
         """
         try:
-            from downloader import (quick_check, quick_check_1p7b, quick_check_whisper_ggml,
+            from downloader import (quick_check, quick_check_1p7b,
                                     quick_check_crispasr)
             s = patch
             model_dir = self._model_dir()
@@ -533,18 +564,22 @@ class WebBackend(TranscribeService):
                 cd = self._crispasr_dir()
                 if not quick_check_crispasr(cd):
                     return False
-                cm = s.get("crisp_model", "whisper")
-                if cm in _QWEN_CASR_MODELS:
-                    _, check_fn, _ = _qwen_casr_dl(cm)
-                    return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
-                if cm in _COHERE_CASR_MODELS:
-                    from downloader import quick_check_cohere2_gguf
-                    return quick_check_cohere2_gguf(model_dir, cm,
-                                                    s.get("crisp_cohere_quant", "q8"))
-                return quick_check_whisper_ggml(cd, s.get("whisper_size", "base"))
+                return self._crisp_model_present(s, model_dir)
         except Exception:
             traceback.print_exc()
         return False
+
+    @staticmethod
+    def _crisp_model_present(s: dict, model_dir: Path) -> bool:
+        """CrispASR 核心已就绪的前提下，所选 Qwen／Cohere／FireRedASR2 GGUF 是否在模型目录。"""
+        from downloader import (quick_check_cohere2_gguf, quick_check_firered_asr2_gguf)
+        cm = WebBackend._crisp_model(s)
+        if cm in _QWEN_CASR_MODELS:
+            _, check_fn, _ = _qwen_casr_dl(cm)
+            return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
+        if cm in _FIRERED_CASR_MODELS:
+            return quick_check_firered_asr2_gguf(model_dir, s.get("crisp_firered_quant", "q4"))
+        return quick_check_cohere2_gguf(model_dir, cm, s.get("crisp_cohere_quant", "q8"))
 
     def _selected_model_detail(self) -> dict:
         """目前所选模型的检查明细：判定的目录 + 缺了哪些文件。
@@ -557,8 +592,9 @@ class WebBackend(TranscribeService):
         零开销。missing 相对 model_dir，missingCrispasr 相对 crispasr_dir。
         """
         from downloader import (quick_check, quick_check_1p7b, quick_check_crispasr,
-                                quick_check_whisper_ggml, missing_files,
-                                missing_files_1p7b, missing_files_whisper_ggml,
+                                missing_files, missing_files_1p7b,
+                                missing_files_cohere2_gguf,
+                                missing_files_firered_asr2_gguf,
                                 missing_files_qwen3_asr_gguf,
                                 missing_files_qwen3_asr_ja_gguf, crispasr_core_issue)
         s = self._settings_raw()
@@ -578,7 +614,7 @@ class WebBackend(TranscribeService):
         detail["crispasrDir"] = str(cd)
         if not quick_check_crispasr(cd):        # 与 selected_model_present 同口径：不带 variant
             detail["coreIssue"] = crispasr_core_issue(cd)
-        cm = s.get("crisp_model", "whisper")
+        cm = self._crisp_model(s)
         if cm in _QWEN_CASR_MODELS:
             quant = s.get("crisp_qwen_quant", "q8")
             miss = (missing_files_qwen3_asr_ja_gguf(model_dir, quant)
@@ -586,29 +622,26 @@ class WebBackend(TranscribeService):
                     else missing_files_qwen3_asr_gguf(model_dir, quant))
             detail["missing"] = miss
         elif cm in _COHERE_CASR_MODELS:
-            from downloader import missing_files_cohere2_gguf
             detail["missing"] = missing_files_cohere2_gguf(
                 model_dir, cm, s.get("crisp_cohere_quant", "q8"))
         else:
-            detail["missingCrispasr"] = missing_files_whisper_ggml(
-                cd, s.get("whisper_size", "base"))
+            detail["missing"] = missing_files_firered_asr2_gguf(
+                model_dir, s.get("crisp_firered_quant", "q4"))
         return detail
 
     def _has_any_model(self) -> bool:
         """机器上是否已有任一可用模型（任一核心任一量化）。供首启页面决策。"""
         try:
-            from downloader import (quick_check, quick_check_1p7b, quick_check_whisper_ggml,
+            from downloader import (quick_check, quick_check_1p7b,
                                     quick_check_qwen3_asr_gguf, quick_check_qwen3_asr_ja_gguf,
-                                    quick_check_cohere2_gguf)
+                                    quick_check_cohere2_gguf, quick_check_firered_asr2_gguf)
             model_dir = self._model_dir()
-            crispasr_dir = self._crispasr_dir()
             if quick_check(model_dir) or quick_check_1p7b(model_dir):
                 return True
-            for q in ("base", "small", "medium", "large", "turbo"):
-                if quick_check_whisper_ggml(crispasr_dir, q):
-                    return True
             for q in ("q4", "q8", "f16"):
                 if quick_check_qwen3_asr_gguf(model_dir, q) or quick_check_qwen3_asr_ja_gguf(model_dir, q):
+                    return True
+                if quick_check_firered_asr2_gguf(model_dir, q):
                     return True
             for cm in _COHERE_CASR_MODELS:
                 for q in ("q4", "q8", "f16"):
@@ -960,11 +993,11 @@ class WebBackend(TranscribeService):
         if backend == "openvino":
             return ("openvino", s.get("cpu_model_size", "0.6B"))
         if backend == "crispasr":
-            cm = s.get("crisp_model", "whisper")
-            if cm == "whisper":
-                extra = s.get("whisper_size", "base")
-            elif cm in _COHERE_CASR_MODELS:
+            cm = self._crisp_model(s)
+            if cm in _COHERE_CASR_MODELS:
                 extra = s.get("crisp_cohere_quant", "q8")   # Cohere 量化也纳入识别
+            elif cm in _FIRERED_CASR_MODELS:
+                extra = s.get("crisp_firered_quant", "q4")  # FireRedASR2 量化也纳入识别
             else:
                 extra = s.get("crisp_qwen_quant", "q8")   # qwen3 量化也纳入识别
             # 加速版本也纳入识别：换 Vulkan↔CUDA 等同换核心，需重启才生效
@@ -976,7 +1009,7 @@ class WebBackend(TranscribeService):
         s = self._settings_raw()
         be = s.get("backend", "openvino")
         if be == "crispasr":
-            cm = s.get("crisp_model", "whisper")
+            cm = self._crisp_model(s)
             if cm == "qwen3-ja":
                 qq = s.get("crisp_qwen_quant", "q8")
                 return (_ENGINE_CASR, _QWEN_JA_CASR_QUANT_LABEL.get(qq, _QWEN_JA_CASR_QUANT_LABEL["q8"]))
@@ -988,10 +1021,8 @@ class WebBackend(TranscribeService):
                 labels = (_COHERE2_NANO_QUANT_LABEL if cm == "cohere2-nano"
                           else _COHERE2_QUANT_LABEL)
                 return (_ENGINE_CASR, labels.get(qq, labels["q8"]))
-            size = s.get("whisper_size", "base")
-            if size not in _WHISPER_SIZES:
-                size = "base"
-            return (_ENGINE_CASR, _WHISPER_LABEL_BY_SIZE[size])
+            qq = s.get("crisp_firered_quant", "q4")
+            return (_ENGINE_CASR, _FIRERED2_QUANT_LABEL.get(qq, _FIRERED2_QUANT_LABEL["q4"]))
         sz = s.get("cpu_model_size", "0.6B")
         return (_ENGINE_OV, "Qwen3-ASR-1.7B INT8" if "1.7B" in sz else "Qwen3-ASR-0.6B")
 
@@ -1265,8 +1296,9 @@ class WebBackend(TranscribeService):
     def health_check(self) -> dict:
         from downloader import (quick_check, quick_check_1p7b, quick_check_aligner,
                                 quick_check_diarization, quick_check_crispasr,
-                                quick_check_whisper_ggml, quick_check_qwen3_asr_gguf,
+                                quick_check_qwen3_asr_gguf,
                                 quick_check_qwen3_asr_ja_gguf, quick_check_cohere2_gguf,
+                                quick_check_firered_asr2_gguf,
                                 find_aligner_gguf,
                                 missing_files_aligner_gguf,
                                 crispasr_variants, _CRISPASR_VERSION)
@@ -1310,29 +1342,26 @@ class WebBackend(TranscribeService):
             ],
         }
 
-        # CRISPASR 路径：核心 exe + Whisper/Qwen 模型 + FA aligner gguf + 共享 diar
+        # CRISPASR 路径：核心 exe + Qwen/Cohere/FireRedASR2 模型 + FA aligner gguf + 共享 diar
         #   核心的「就绪」条件含版本与加速版本 → 旧版或选了别的加速版本都算未就绪，
         #   会在加载时自动重新下载（消息里标明目前选的是哪一个 build）。
         variant = self._crisp_variant()
         variants_meta = crispasr_variants()
         vmeta = variants_meta.get(variant, variants_meta["vulkan"])
         core_ok = quick_check_crispasr(crispasr_dir, variant)
-        whisper_size = s.get("whisper_size", "base")
         qwen_quant = s.get("crisp_qwen_quant", "q8")
         cohere_quant = s.get("crisp_cohere_quant", "q8")
+        firered_quant = s.get("crisp_firered_quant", "q4")
         fa_quant = s.get("crisp_fa_quant", "q5")
         crisp = {
             "label": (f"CRISPASR（{vmeta.get('short') or vmeta['label']}："
-                      f"OpenAI Whisper + Qwen + Cohere）"),
+                      f"Qwen + Cohere + FireRedASR2）"),
             "backend": "crispasr",
             "items": [
                 item("core", (f"CrispASR {_CRISPASR_VERSION} 核心"
                               f"（{vmeta.get('short') or vmeta['label']}）"),
                      core_ok, "已下载",
                      f"未下载或版本不符（约 {vmeta['size_mb']}MB，启用时下载）"),
-                item("whisper", f"OpenAI Whisper 模型（{whisper_size}）",
-                     quick_check_whisper_ggml(crispasr_dir, whisper_size),
-                     "已下载", "未下载（启用时下载）"),
                 item("qwen", f"Qwen3-ASR-1.7B 模型（{qwen_quant.upper()}）",
                      quick_check_qwen3_asr_gguf(model_dir, qwen_quant),
                      "已下载", "未下载（启用时下载）"),
@@ -1345,6 +1374,9 @@ class WebBackend(TranscribeService):
                 item("cohere2_nano", f"Cohere Transcribe 2 Nano 模型（{cohere_quant.upper()}）",
                      quick_check_cohere2_gguf(model_dir, "cohere2-nano", cohere_quant),
                      "已下载", "未下载（启用时下载）"),
+                item("firered2", f"FireRedASR2-AED 模型（{firered_quant.upper()}）",
+                     quick_check_firered_asr2_gguf(model_dir, firered_quant),
+                     "已下载", "未下载（启用时下载；标点模型 FireRedPunc 随之一并下载）"),
                 item("fa", f"时间轴对齐 FA（aligner gguf {fa_quant.upper()}）",
                      find_aligner_gguf(model_dir, fa_quant, crispasr_dir) is not None,
                      "已下载",

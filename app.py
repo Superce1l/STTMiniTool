@@ -43,13 +43,13 @@ from chatllm_engine import (
     format_vad_diag, detect_degenerate_asr,
 )
 
-# ── CrispASR 后端（可选，OpenAI Whisper / Qwen3 走 Vulkan）─────────────
+# ── CrispASR 后端（可选，Qwen3 / Cohere 走 GPU）────────────────────────
 try:
-    from crisp_engine import CrispWhisperEngine
+    from crisp_engine import CrispAsrEngine
     _CRISPASR_AVAILABLE = True
 except Exception as _crisp_import_err:
     _CRISPASR_AVAILABLE = False
-    CrispWhisperEngine  = None
+    CrispAsrEngine = None
     # 不再完全静默：导入失败（依赖缺失/代码错误）会被误读成「没有显卡」，
     # 留痕后日志里能看到真实原因。
     try:
@@ -59,44 +59,10 @@ except Exception as _crisp_import_err:
     except Exception:
         pass
 
-# ── 字幕分行（全引擎共享，与 CrispASR/Whisper 统一）────────────────────
+# ── 字幕分行（全引擎共享，OpenVINO / CrispASR 统一）──────────────────────
 from subtitle_lines import MAX_CHARS, _ts_chatllm_to_subtitle_lines, write_transcript
 import subtitle_lines as _subs
 from engine_types import TranscribeResult, SAMPLE_RATE, VAD_THRESHOLD, base_dir   # 跨引擎共享常数（原多处重复）
-
-def _resolve_backend(core: str, model_label: str):
-    """(核心, 模型标签) → (backend, 量化/尺寸)。三层选择的中央映射。
-
-    返回：
-      ("crispasr", "base"|"small"|"medium"|"large"|"turbo") — OpenAI Whisper
-      ("openvino", "1.7B"|"0.6B")   — Qwen OpenVINO
-    """
-    if "Whisper" in core:
-        label = model_label.lower()
-        size = next((s for s in ("turbo", "large", "medium", "small", "base")
-                     if s in label), "base")
-        return "crispasr", size
-    if "1.7B INT8" in model_label:
-        return "openvino", "1.7B"
-    return "openvino", "0.6B"
-
-
-def _core_for_backend(backend: str) -> str:
-    """backend → 核心标签（加载完成后同步 UI 用）。"""
-    return "Whisper" if backend == "crispasr" else "Qwen"
-
-
-def _ui_core_model(settings: dict):
-    """settings → (核心标签, 模型标签)，供加载后同步 UI 下拉。"""
-    backend = settings.get("backend", "openvino")
-    if backend == "crispasr":
-        size = settings.get("whisper_size", "base")
-        label = {"base": "Whisper Base", "small": "Whisper Small",
-                 "medium": "Whisper Medium", "large": "Whisper Large",
-                 "turbo": "Whisper Large Turbo"}.get(size, "Whisper Base")
-        return "Whisper", label
-    sz = settings.get("cpu_model_size", "0.6B")
-    return "Qwen", ("Qwen3-ASR-1.7B INT8" if "1.7B" in sz else "Qwen3-ASR-0.6B")
 
 # ── 路径 ──────────────────────────────────────────────
 # PyInstaller 冻结时，模型应放在 EXE 旁边（非 _internal/）；base_dir() 收敛于 engine_types.py
@@ -434,7 +400,7 @@ class ASREngine:
         self.ready       = False
         self._lock       = threading.Lock()
         # 取消事件：webview_backend.cancel() 置位 → process_file 在段间提前
-        # 返回（与 CrispWhisperEngine.cancel_event 同一契约，调用端统一处理）。
+        # 返回（与 CrispAsrEngine.cancel_event 同一契约，调用端统一处理）。
         self.cancel_event = threading.Event()
         self.vad_sess    = None
         self.audio_enc   = None
