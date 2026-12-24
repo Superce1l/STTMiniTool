@@ -123,8 +123,11 @@ class TestSetCustomModel(_CustomCase):
         self.assertNotEqual(self.be._identity_for("crispasr", {**s, "crisp_custom_model": str(self.d / "other.gguf")}), ident)
         self.assertNotEqual(self.be._identity_for("crispasr", {**s, "crisp_custom_backend": "qwen3"}), ident)
         self.assertNotEqual(self.be._identity_for("crispasr", {**s, "crisp_custom_aligner": "off"}), ident)
-        # 路径大小写不同不算换模型（Windows）
-        self.assertEqual(self.be._identity_for("crispasr", {**s, "crisp_custom_model": str(m).upper()}), ident)
+        # 路径大小写不同不算换模型（Windows）。从绝对化后的路径出发改大小写：CI 的
+        # Windows runner 上 %TEMP% 本身是 8.3 短名（C:\RUNNER~1\…），resolve() 会把它
+        # 展开成长名——拿未展开的短名去比，比出来的差异来自短名而非大小写。
+        self.assertEqual(self.be._identity_for(
+            "crispasr", {**s, "crisp_custom_model": str(m.resolve()).upper()}), ident)
 
     def test_presence_and_detail_follow_external_files(self):
         # 核心不在 → 一律未就绪；核心在 → 看自选文件
