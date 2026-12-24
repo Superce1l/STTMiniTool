@@ -8,7 +8,7 @@
 > 的本地改进分支（fork 起点 v2.0.0）。上游的繁体中文界面、批量识别、端点服务等内容在本分支中
 > 已按需移除或替换。本仓库地址：https://github.com/Superce1l/STTMiniTool
 >
-> 当前版本 **v2.5.3** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
+> 当前版本 **v2.5.4** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
 
 ---
 
@@ -57,6 +57,8 @@
 - 👥 **说话者分离**：可指定人数，SRT 自动标记「说话者1／2…」；识别结果里点标签可**逐行切换说话者**（可新增说话者手工纠错）或**自定义改名**（导出同步）
 - 💬 **识别提示（参考文字）**：贴入歌词、关键字或背景说明，提升识别准确度
 - 🧩 **多推理核心 + 热切换**：CrispASR（GPU：CUDA／Vulkan 可选）／OpenVINO（纯 CPU），模型页切换免重启、就地热切换
+- 🧪 **自选外部 GGUF**：主模型 GGUF、模型架构、时间轴对齐器三样自选，文件原位加载、不下载——模型作者不必等目录收录即可测试新微调／新量化档；命令行 `--gguf` 同样可用
+- 🚨 **加载失败看得见**：下载失败只报错、不静默换引擎去改下另一套模型；原因留在模型页，证书被拒的下载可「仅此一次」继续
 - 📜 **运行日志**：转录／加载／下载事件自动记录到 `logs/`，问题可回溯
 - ✂️ **长音频切片**：>2 小时自动 FFmpeg 切片转录，切片时长依可用内存自适应，稳定不爆内存
 - 🎨 **深浅色主题 + 界面缩放 + 双语界面**（简体／English）
@@ -138,9 +140,12 @@
 - **系统自检**：逐核心 × 逐能力列出文件就绪状况（绿＝已备、黄＝启用时自动下载、红＝需处理）；
   「共享组件」另列 FFmpeg 与说话者分离模型（两核心共用）
 - **检测到的设备**：CPU 与各显卡（含显存大小与可用量）
-- **推理引擎二选一**：OpenVINO（纯 CPU，2 种模型）／CrispASR（GPU，14 种模型），选择后进入模型下拉
+- **推理引擎二选一**：OpenVINO（纯 CPU，2 种模型）／CrispASR（GPU，14 种目录模型 + 自选外部 GGUF），选择后进入模型下拉
 - **选择模型 + 检查明细**：所选模型的就绪状态一目了然——程序检查的模型目录、CrispASR 核心目录、
   缺哪些文件（「明明有模型却说未下载」时的自查依据）
+- **自选外部 GGUF**：模型下拉选「自定义外部 GGUF」后出现面板——主模型 GGUF、模型架构（`--backend`）、
+  时间轴对齐器三样自选，文件原位加载、不下载不拷贝；点「套用自选模型」后再「下载并加载模型」
+  即热切换（详见下文「自选外部 GGUF」）
 - **推理加速版本**：检测显卡后推荐 CrispASR 的 CUDA／Vulkan／CPU build，可自行改选（加载时自动下载切换）
   - **NVIDIA → 默认 CUDA**（驱动 ≥580 选 CUDA 13，否则 CUDA 12；自带 runtime，免装 Toolkit）
   - **AMD / Intel → Vulkan**（Windows 无 ROCm/SYCL，Vulkan 即最佳解）
@@ -257,6 +262,35 @@ CrispASR 只实现了 AED 这一变体；8B 的 FireRedASR2-LLM 不在其中。
 不到 1 GB、显存占用低）；Qwen3-ASR 胜在多语覆盖、速度（约快一倍）、原生标点与
 「识别提示」偏置。
 
+### 自选外部 GGUF（`custom`，issue #12）
+
+主模型与时间轴对齐器**随心配**：模型作者不必等目录收录，即可用本工具测试新的微调版／
+合并版／新量化档。文件**原位加载**（不下载、不拷贝、不改名），CrispASR 核心与加速版本
+照旧复用。
+
+| 面板项 | 说明 |
+|--------|------|
+| **主模型 GGUF** | 任意路径的 `.gguf`；「浏览…」走原生文件对话框，也可直接粘贴路径 |
+| **模型架构** | 对应 `crispasr --backend`：`qwen3-1.7b` / `qwen3` / `cohere_v2` / `firered-asr`；「自动」按文件名推断（`qwen3`／`cohere`／`firered` 关键字），推不出就要求手选 |
+| **时间轴对齐器** | **默认**＝目录里的 qwen3 ForcedAligner（缺则自动下载，精度档沿用设置页）；**自选**＝任意对齐器 GGUF；**不使用**＝只用模型自带时间戳 |
+
+约束与行为：
+
+- **架构受限于 CrispASR**：只跑得上表四种架构或其微调版（Whisper 系与 FireRedASR2-LLM 不支持）；
+  架构选错要到**开始转录时**才由核心报错（工具转述核心输出），换对架构重新加载即可。
+- **对齐器兼容性由使用者把关**：qwen3 ForcedAligner 的类别表按**简体**输出建立，微调模型若原生
+  输出繁体等文字（如 TEA-ASR），请选「不使用」，否则字级时间轴会出私用区乱码；「自选」对齐器
+  会无视文件名上的兼容性判断，强制挂上。
+- **FireRedASR2-AED 不能关对齐器**（它原生不输出 token 时间戳），套用时直接报错；标点仍自动配
+  FireRedPunc。
+- **换文件＝换模型**：主模型路径、架构、对齐器任一改动都算新身份，需重新「下载并加载模型」；
+  系统自检会多出「自选外部 GGUF」「自选时间轴对齐器」两行，外部文件缺了是**红灯**（不会自动下载）。
+- **中文路径**：模型落在含中文的目录且卷上没有 8.3 短名时，工具会为其建一个纯 ASCII 别名
+  （目录联接／硬链接，临时目录下、退出即清）再交给 crispasr，原文件不动。
+- **命令行**同样可用（只影响这一次执行）：
+  `STTMiniTool.exe transcribe a.wav --gguf D:\m\my-ft-q8_0.gguf --backend qwen3-1.7b --aligner D:\m\aligner.gguf`
+  （`--aligner off`＝不挂；留空＝默认对齐器；`--backend` 留空＝按文件名推断）。
+
 ### Qwen · OpenVINO（纯 CPU）
 
 免显卡、免驱动，纯 CPU 即可执行。**0.6B**（轻量，开箱即用）与 **1.7B INT8 KV-Cache**（更准，按需下载）。
@@ -277,7 +311,8 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 
 常用选项：`-l Chinese`（指定语言）、`--profile zh|ja`（依用途换模型，
 **只影响这次执行**）、`--hint "人名、术语"`、`--diarize [--speakers N]`、
-`-o out.srt -f srt|txt|json|ass|vtt`（ass 有字级数据时自动带 `\k` 卡拉OK）。
+`-o out.srt -f srt|txt|json|ass|vtt`（ass 有字级数据时自动带 `\k` 卡拉OK）、
+`--gguf 主模型.gguf [--backend 架构] [--aligner 对齐器.gguf|off]`（自选外部 GGUF，见上文）。
 退出码 `0` 成功／`1` 转录失败／`2` 参数错误。输入文件**全部不存在**时直接回 `2`，
 不建后端、不加载模型；部分不存在时其余照常转录，回 `1`。
 
@@ -285,23 +320,24 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 
 ## 版本历史
 
-当前版本 **v2.5.3**（[发行说明](docs/release-notes-v2.5.3.md) ·
-[GitHub Release](https://github.com/Superce1l/STTMiniTool/releases/tag/v2.5.3)）：
-界面重设计「仪器台」+ 新程序图标 + 自绘标题栏。
+当前版本 **v2.5.4**（[发行说明](docs/release-notes-v2.5.4.md) ·
+[GitHub Release](https://github.com/Superce1l/STTMiniTool/releases/tag/v2.5.4)）：
+自选外部 GGUF 模型 + 加载失败显式报错。
 
-- 🎨 **界面「仪器台」**：冷灰石墨的仪器面板——顶栏导航 rail、取景框式拖放区 + 规格行、
-  账本式字幕行（起止时间码两行右对齐）、模型页两栏、设置页纯行列表；**深色改为默认
-  主题**，浅色「冷白」与「跟随系统」在 设置 → 外观主题（已选浅色的不受影响）；
-- 🖼️ **新程序图标**：石墨圆角底 + 四根胶囊竖条（最高一根冷光青），与顶栏品牌标记同一
-  几何；任务栏 / Alt+Tab / 窗口 / 标签页图标一并更新；
-- 🪟 **自绘标题栏**：原生窗口不再带系统标题栏（Win10 上系统标题栏没法单独配色，深色
-  主题下总顶一条白）——顶栏空白处拖动、双击最大化，右侧最小化 / 最大化 / 关闭；四边
-  缩放、阴影、Win + 方向键贴边分屏、Alt+Space、Alt+F4 仍是原生行为；浏览器 / Edge
-  fallback 窗口不显示按钮；
-- 🐛 **修复**：模型页改选另一核心后顶栏状态点立即翻「待切换」；无标题栏窗口最大化盖住
-  任务栏、还原后窗口自己撑大一圈、浅色主题顶边一条黑条、启动先闪一下系统标题栏；
-- 🧪 **测试** 361 → 373 例；实机在 150% 与 100% 两种缩放下各验一遍；冻结包 onedir /
-  onefile 均已实测（含 onedir 真实转录；范围与未测项见发行说明）。
+- 🧩 **自选外部 GGUF（issue #12）**：模型页新增「自定义外部 GGUF」——主模型 GGUF、模型架构
+  （`crispasr --backend`）、时间轴对齐器（默认／自选／不使用）三样自选，文件原位加载、不下载
+  不拷贝；架构须是 CrispASR 已支持的 Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED 或其
+  微调版；换文件即换模型，系统自检多出「自选外部 GGUF」「自选时间轴对齐器」两行；命令行
+  `transcribe --gguf <主模型> [--backend 架构] [--aligner 对齐器.gguf|off]`；
+- 🚨 **加载失败显式报错（issue #13）**：下载失败只报错、不再静默换引擎去改下另一套模型；引擎
+  起不来时有旧引擎退回旧引擎，否则仅当 OpenVINO 模型已在本地才退回 CPU 核心；原因留在模型页，
+  证书被拒的下载可「仅此一次：不验证证书继续下载」；查询失败得来的 CrispASR 版本缓存可作废
+  重查，保底版本 0.8.33 → 0.8.60；
+- 🛠 **非 ASCII 路径**：8.3 短名取不到时，exe／模型／对齐器改走纯 ASCII 别名（目录联接／硬链接，
+  临时目录下、退出即清）再交给 crispasr——含中文目录里的自选模型此前只能报「找不到文件」；
+- 🔧 **CI**：单元测试改为只在 Windows 上跑；
+- 🧪 **测试** 全套 431 例；源码版自选模型真实转录（外部文件 + 自选对齐器 / 对齐器 off）、模型页
+  面板无头 Edge 全流程均已实测（范围与未测项见发行说明）。
 
 更早的版本见 [GitHub Releases](https://github.com/Superce1l/STTMiniTool/releases)
 与 `docs/` 下各版的 `release-notes-*.md`。
@@ -335,10 +371,10 @@ subtitle_lines.py       # 全引擎共享字幕分行（字级时间轴 → 字�
 engine_types.py         # 引擎共享结果类型与常数（SAMPLE_RATE/VAD 阈值/FA 文件名/子进程样板）
 settings_store.py       # settings.json 单点读写（锁 + 原子替换 + mtime 缓存）
 slicing.py              # 长音频切片纯函数层（切片计划/合并去重/SRT 解析/跨片说话者匹配/指派）
-model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；CLI --profile 同源）
+model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；含「自定义外部 GGUF」目录项；CLI --profile 同源）
 transcription_service.py# 转录编排 mixin（WebBackend 继承：单片/切片/ffmpeg 就绪）
 transcription_queue.py  # 转录队列（单 worker FIFO；暂停/恢复、进度、结果；事件经 SSE 推送）
-tests/                  # 单元测试 373 例（unittest；python -m unittest discover -s tests）
+tests/                  # 单元测试 431 例（unittest；python -m unittest discover -s tests）
 fa_aligner.py           # ForcedAligner 字级时间轴（OpenVINO 卡拉OK逐字用，调 chatllm main.exe）
 diarize.py              # 说话者分离引擎（外部 ONNX，不依赖 torch）
 audio_io.py             # 音频读取（16k mono，零 librosa/numba）
@@ -354,7 +390,7 @@ assets/make_icon.py     # 图标生成（纯 Pillow：assets/icon.ico / icon.png
 scripts/fetch_fonts.py  # 取界面字体到本地（webview/fonts/ + css/fonts.css；需联网，仅标准库）
 pyproject.toml          # ruff / mypy 工具链配置（CI 分级门禁）
 requirements-lock.txt   # 依赖锁定版本（可复现构建）
-.github/workflows/ci.yml# CI：unittest（Windows+Ubuntu）/ ruff / mypy
+.github/workflows/ci.yml# CI：unittest（Windows）/ ruff / mypy
 docs/                   # 发行说明等文档
 ```
 
@@ -373,7 +409,7 @@ pip install -r requirements.txt        # 或 requirements-lock.txt（精确锁�
 python app_webview.py          # 启动 WebView 界面
 ```
 
-运行测试（373 例，无需模型即可跑绝大部分）：
+运行测试（431 例，无需模型即可跑绝大部分）：
 
 ```bash
 python -m unittest discover -s tests

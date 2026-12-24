@@ -9,12 +9,56 @@
 """
 from __future__ import annotations
 
-__version__ = "2.5.3"
+__version__ = "2.5.4"
 
 # WebView 版独立版本字符串（与 __version__ 同值）。
 # 显示于 WebView 设置页的版本徽章；保留常数名是为了不动既有引用
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
+
+# ── 2.5.4 更新汇总（自选外部 GGUF + 加载失败显式报错）────────────────────
+#   模型：新增「自定义外部 GGUF」目录项（issue #12）——主模型 GGUF、模型架构
+#         （crispasr --backend：qwen3-1.7b / qwen3 / cohere_v2 / firered-asr，
+#         auto 按文件名推断）与时间轴对齐器（默认 qwen3 ForcedAligner／自选
+#         GGUF／不使用）三样自选，文件原位加载、不下载不拷贝；模型作者不必等
+#         目录收录即可测试新微调／合并版／新量化档。设置落 crisp_model=custom +
+#         crisp_custom_model / _backend / _aligner；身份识别码含文件路径（换文件
+#         即换模型）；就绪判定、缺失明细、系统自检都看外部文件（缺了是红灯，
+#         不自动下载）。CLI：transcribe --gguf <主模型> [--backend 架构]
+#         [--aligner 对齐器.gguf|off]，只影响这一次执行。
+#   引擎：CrispAsrEngine.load(fa_mode=on|off) 三态覆写——on 无视文件名上的对齐器
+#         兼容判断（自选了配套对齐器时用），off 不挂对齐器（微调模型原生输出繁体
+#         时用）；firered-asr 的字级时间轴只能靠对齐器，不接受 off。无法按文件名
+#         推断架构的自选文件明确报错并要求手选，不落到 whisper 主路径。
+#   路径：非 ASCII 路径防线补第二道——8.3 短名取不到时给 exe／模型／对齐器建
+#         纯 ASCII 别名（文件名是 ASCII → 所在目录的目录联接，跨卷可用；否则同
+#         卷硬链接换 ASCII 名），集中放纯 ASCII 临时目录的 stt_alias/，进程退出
+#         只删链接本身。自选的外部模型多半落在含中文的目录里，此前只能原样传给
+#         crispasr 让它自己报「找不到文件」。
+#   界面：模型页选中「自定义外部 GGUF」后出现面板（主模型路径 + 浏览…、架构下拉、
+#         对齐器三态 + 自选对齐器路径、提示条、「套用自选模型」与状态 chip）；
+#         /api/custom-model 校验不过回 {ok:false,error} 且设置不动；套用后重算
+#         「缺哪些文件」明细与系统自检。
+#   加载：下载失败显式报错、不再静默换引擎；证书被拒可「仅此一次」继续（issue
+#         #13）——下载调用经 _fetch 包成 ModelDownloadError，下载阶段失败只报错
+#         不换引擎、不改下另一套模型；引擎阶段失败有旧引擎退回旧引擎，没有则
+#         仅当 OpenVINO 模型已在本地才退回 CPU 核心；终局 status 事件带 error /
+#         errorKind / certUntrusted 与 loadDone；查询失败得来的 CrispASR 版本缓存
+#         可作废重查；保底版本 0.8.33 → 0.8.60。
+#   测试：全套 431 例（issue #13 的加载善后见 test_load_fallback.py；issue #12 新增
+#         test_custom_model.py 19 例——含「目录模型仍各自解析到量化档文件」的回归
+#         ——与 /api/custom-model、/api/browse-file 路由 2 例；目录项数 16 → 17）。
+#         ruff／mypy 通过。CI 的单测改为只在 Windows 上跑。
+#   实机：外部模型（Qwen3-ASR-1.7B Q4 复制成文件名推不出架构的 my-finetune-v2.gguf）
+#         + 显式 --backend qwen3-1.7b + 自选对齐器，GTX 1660 SUPER / CUDA 13 /
+#         核心 0.8.58：TTS 样本逐字正确、字级时间戳完整；--aligner off 同样成功
+#         （仅段级时间轴）；不给 --backend 退出码 2 并说明原因。模型页面板在无头
+#         Edge 里走完整流程（选目录项 → 填路径 → 缺文件报错 → 套用 → 自检出现
+#         自选行 → 切回目录模型收起），无 JS 异常。冻结包实测范围见
+#         docs/release-notes-v2.5.4.md。
+#   未实测：Cohere／FireRed 架构的自选文件做真实推理（仅单测覆盖参数口径）；
+#         原生输出繁体的真实微调模型（对齐器 off 只用 TTS 样本验过）；Vulkan／
+#         CPU 核心上的自选模型；真实证书被劫持的网络；Windows 11。
 
 # ── 2.5.3 更新汇总（界面重设计「仪器台」+ 新程序图标 + 自绘标题栏）────────
 #   界面：前端整体换成冷灰石墨的「仪器台」设计系统（webview/css/app.css 重写，
