@@ -75,7 +75,31 @@
 - 模型页面板在无头 Edge 里对真实后端走完整流程（选目录项 → 填路径 → 指向不存在的文件时
   报「找不到主模型文件」→ 套用 → 系统自检出现「自选外部 GGUF」「自选时间轴对齐器」两行 →
   切回目录模型时面板收起 → 切换英文界面），无 JS 异常。
-- 冻结包：〔构建后补入〕
+- PyInstaller 冻结包（`build_webview.bat`，onedir 176.9 MB / onefile 173.8 MB；隔离目录运行，
+  不碰开发目录的设置与模型；包由 `014b998` 的代码构建，其后的提交只改测试与文档）：
+  - 命令行：onedir 与 onefile 的 `--version` 均报 2.5.4；onedir `status --json` 正常（1.9 秒，
+    模型下拉含「自定义外部 GGUF」目录项）；
+  - **真实转录**（onedir 与 onefile 各一遍，GTX 1660 SUPER / CUDA 13）：主模型放在**含中文的
+    目录**里（`外部模型\my-finetune-v2.gguf`，Qwen3-ASR-1.7B Q4 复制成文件名推不出架构的名字），
+    `--gguf … --backend qwen3-1.7b --aligner <自选对齐器>`——两包都逐字正确、字级时间戳完整
+    （SRT 落盘、`ok: true`）；中文路径经纯 ASCII 别名（`%TEMP%\stt_alias\` 下的目录联接）交给
+    crispasr；
+  - onedir 那一遍顺带走了核心升级：本地核心 0.8.58、上游最新 0.8.61 → 加载时经新的下载善后
+    自动下载并替换（约 7.6 MB/s，下载 + 加载 + 转录全程 70.6 秒），`crispasr_build.json` 记为
+    0.8.61；onefile 复用这份核心，9.3 秒（含解压）完成转录；
+  - onefile 的 `_MEI` 解压目录已清理；两包跑完无残留 `STTMiniTool.exe` / `crispasr.exe`；程序
+    目录只多出 `logs\`、`subtitles\`、`queue-archive\`（onefile 另有 `settings.json`）。
+- **未实测**：冻结包的图形界面（窗口实例未启动；面板在源码版 + 无头 Edge 里验过，冻结包内
+  的界面资源与源码版一致）；Cohere／FireRed 架构的自选文件做真实推理；原生输出繁体的真实
+  微调模型（对齐器「不使用」只用 TTS 样本验过）；Vulkan／CPU 核心上的自选模型；真实证书被
+  劫持的网络（「仅此一次」只在单测与模拟里验过）；Windows 11。
+
+### 校验
+
+| 文件 | 大小 | SHA256 |
+|------|------|--------|
+| `STTMiniTool-v2.5.4-windows.zip`（onedir） | 176.9 MB | `A06EDD84DDBAC034FB1140616AE703434C458CCB709EAB4913024BBA9B19598B` |
+| `STTMiniTool-v2.5.4-onefile-windows.zip`（onefile） | 173.8 MB | `792D993FD38CE9498B1D7D3701DB760C9CF983A76560886CBEA1AAD5E9E0E5D3` |
 
 ### 升级说明
 

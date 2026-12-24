@@ -337,7 +337,8 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
   临时目录下、退出即清）再交给 crispasr——含中文目录里的自选模型此前只能报「找不到文件」；
 - 🔧 **CI**：单元测试改为只在 Windows 上跑；
 - 🧪 **测试** 全套 431 例；源码版自选模型真实转录（外部文件 + 自选对齐器 / 对齐器 off）、模型页
-  面板无头 Edge 全流程均已实测（范围与未测项见发行说明）。
+  面板无头 Edge 全流程、冻结包 onedir / onefile 以自选模型（主模型放含中文的目录）真实转录
+  均已实测（范围与未测项见发行说明）。
 
 更早的版本见 [GitHub Releases](https://github.com/Superce1l/STTMiniTool/releases)
 与 `docs/` 下各版的 `release-notes-*.md`。
