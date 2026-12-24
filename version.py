@@ -9,12 +9,61 @@
 """
 from __future__ import annotations
 
-__version__ = "2.5.2"
+__version__ = "2.5.3"
 
 # WebView 版独立版本字符串（与 __version__ 同值）。
 # 显示于 WebView 设置页的版本徽章；保留常数名是为了不动既有引用
 # （webview_backend._app_version / setting.py 版本徽章）。
 WEBVIEW_VERSION = __version__
+
+# ── 2.5.3 更新汇总（界面重设计「仪器台」+ 新程序图标 + 自绘标题栏）────────
+#   界面：前端整体换成冷灰石墨的「仪器台」设计系统（webview/css/app.css 重写，
+#         规范见 docs/design/DESIGN.md）——结构＝墨色、活动＝冷光（唯一彩色
+#         出口）、状态＝语义色；层级靠发丝线、五级底色台阶与留白，没有阴影／
+#         渐变／彩色光晕。侧栏 → 顶栏导航 rail；拖放区改取景框式（蒙版波形 +
+#         四角括号）+ 规格行参数；字幕结果改账本式逐行（发丝线相邻、起止时间码
+#         两行右对齐）；模型页两栏（设备 + 自检 | 引擎 / 模型 / 加速 / 加载）；
+#         设置页去卡片外壳改纯行列表，分「通用 / 模型与下载」两组。深色改为
+#         默认主题（CSS :root、前端回退、后端默认值、mock 数据全对齐），浅色
+#         「冷白」与「跟随系统」仍在设置 → 外观主题里；没设置过的用户升级后
+#         看到的是深色，已存 appearance=light 的不受影响。
+#   图标：assets/make_icon.py 重写（纯 Pillow：超采样 + 16/20/24 px 手调点阵 +
+#         自写 ICO 封装），石墨圆角底 + 四根胶囊竖条、最高一根冷光青，与顶栏
+#         品牌标记同一几何。产出 assets/icon.ico（16–256 八档）/ icon.png 与
+#         webview/favicon.ico / .png；运行时按系统度量 WM_SETICON 装大 / 小两档
+#         （SendMessageTimeout，窗口线程卡住最多等 1 秒）。
+#   标题栏：原生窗口不再带系统标题栏——Win10 上 DWM 的标题栏深色属性不生效
+#         （属性 20 报 E_INVALIDARG，19 返回成功但画不出来），深色界面顶上永远
+#         横一条白。窗口以 hidden=True 建出，后台线程拿到 HWND 后去掉 WS_CAPTION
+#         （四边缩放、阴影、贴边分屏、Alt+Space、Alt+F4 仍是原生行为）、挂好
+#         图标再 show()，首帧就是自绘顶栏（不闪系统标题栏）。页面顶栏兼任：空白
+#         处拖动 / 双击最大化，右侧 ─ □ ✕ 经 POST /api/window 发系统消息（关闭
+#         照常过「有任务在跑」拦截）；/api/window 回 native:false（浏览器 / Edge
+#         fallback）时不画按钮（webview/js/windowControls.js）。
+#   标题栏：配套的窗口过程修正（app_webview.py 直接改 GWL_WNDPROC 做子类——
+#         SetWindowSubclass 的登记表按线程存放，从工作线程挂上不生效）：
+#         · WM_GETMINMAXINFO 把最大化矩形钳到任务栏以外（无标题栏的带框窗口
+#           默认按全屏窗口摆，会盖住任务栏）；
+#         · WM_WINDOWPOSCHANGING 按回系统给的还原矩形——WinForms 还原后会按
+#           「还带着标题栏」的非客户区把窗口补大一圈（150% 下每还原一次
+#           +2×+36 px）；
+#         · WM_NCCALCSIZE 让客户区顶边盖住顶部框架（只去 WS_CAPTION 时顶上留
+#           一圈框架高度，DWM 不画 → 浅色主题下一条黑条），WM_NCHITTEST 把窗口
+#           顶上那一条自判成 HTTOP 保住上边缩放（缩放带高度取原过程算出的框架
+#           高度：实机 SM_CYPADDING 返回 1204 这种坏值）。
+#   修复：模型页改选另一核心后顶栏状态点仍亮「模型已就绪」（状态点只在加载事件
+#         后刷新）——set_backend / set_model / set_accel 持久化后各推一次 status。
+#   实机：真实后端 + WebView2（Windows 10 1909，1920×1200 @150% 与 @100% 两种
+#         缩放）——70 秒音频全流程（37 段 / 2 个说话者）；拖动位移与指针一致、
+#         最大化态拖动先还原再跟随、最大化 / 最小化 / 还原尺寸稳定、八向命中
+#         测试正确、浅色主题顶边无黑条、关闭确认 / 双开保护 / instance.json 清理
+#         正常。mock 数据掩盖、实机才暴露并已修的四处样式问题见
+#         docs/release-notes-v2.5.3.md。
+#   测试：361 → 373 例（tests/test_window_api.py 11 例：/api/window 分发 / 数值清洗 /
+#         最大化矩形钳工作区 / 窗口过程兜底；选择即推 status 1 例）。ruff 通过。
+#   未实测：Windows 11、冻结包（本版改动后未重新打包验证）、CrispASR（GPU）
+#         路径（当天加速器包下载只有几十到一百多 KB/s，543 MB 没下完）、拖到屏幕
+#         边缘贴边分屏（自绘顶栏未做，Win + 方向键可用）。
 
 # ── 2.5.2 更新汇总（新模型 FireRedASR2-AED + 移除 OpenAI Whisper 系列）──────
 #   模型：新增 FireRedASR2-AED（FireRedTeam，1.1B，Apache-2.0）三个下载选项

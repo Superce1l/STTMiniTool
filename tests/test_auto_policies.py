@@ -147,6 +147,25 @@ class TestStatusModelFields(_BackendCase):
         self.be._remember_active("crispasr")
         self.assertFalse(self.be.get_status()["selectionDiffers"])
 
+    def test_selection_pushes_status_event(self):
+        """选定一变就推 status：顶栏状态点立刻刷新成「待切换」，不等下次加载事件"""
+        import app as core
+        pushed = []
+        self.be._emit = lambda kind, payload: pushed.append((kind, payload))
+        self.be.engine = core.ASREngine()
+        self.be.engine.ready = True
+        self.be._remember_active("openvino")
+        pushed.clear()
+        self.be.set_model("CrispASR", "Qwen3-ASR-1.7B Q4 (CRISPASR)")
+        self.assertEqual([k for k, _ in pushed], ["status"])
+        self.assertEqual(pushed[0][1], {"modelReady": True})
+        pushed.clear()
+        self.be.set_backend("crispasr")
+        self.assertEqual([k for k, _ in pushed], ["status"])
+        pushed.clear()
+        self.be.set_accel("cuda13")
+        self.assertEqual([k for k, _ in pushed], ["status"])
+
     def test_accel_variant_counts_as_differs(self):
         # 加速版本纳入身份（vulkan→cuda 等同换核心）
         import app as core

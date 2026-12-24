@@ -183,16 +183,17 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     drop.classList.add("has-file");
     const meta = f.sizeSec ? T("file.sizeSec", "{n} 秒", { n: f.sizeSec })
                            : (f.size ? (f.size / 1048576).toFixed(1) + " MB" : "");
-    drop.innerHTML = `<span class="file-chip">${STTUtil.escapeHtml(f.name)}
+    drop.innerHTML = `<span class="file-chip"><span class="fn">${STTUtil.escapeHtml(f.name)}</span>
       ${meta ? `<span class="meta">${meta}</span>` : ""}
       <button class="x" title="${T("common.remove", "移除")}">✕</button></span>`;
     drop.querySelector(".x").addEventListener("click", ev => { ev.stopPropagation(); setFile(null); });
     syncRunButton();
   }
   function renderDropEmpty() {
+    // 带 data-i18n 属性：切换界面语言时 I18N.apply 会一并更新（与 index.html 初始标记一致）
     drop.innerHTML = `<div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg></div>
-      <div class="big">${T("file.dropBig", "拖曳音讯到此，或<b>点击选择文件</b>")}</div>
-      <div class="sub">${T("file.dropSub", "支持 mp3 / wav / m4a / 视频音轨")}</div>`;
+      <div class="big" data-i18n-html="file.dropBig">${T("file.dropBig", "拖曳音讯到此，或<b>点击选择文件</b>")}</div>
+      <div class="sub" data-i18n="file.dropSub">${T("file.dropSub", "支持 mp3 / wav / m4a / 视频音轨")}</div>`;
   }
 
   // ════════════════════════════════════════════════════════
@@ -1138,6 +1139,7 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     blk.textContent = s.text;
     blk.title = (s.speaker ? spkDisplay(s.speaker) + "：" : "") + s.text;
     blk.className = "seg-block" + (s.speaker ? " spk-" + (((s.speaker - 1) % 3) + 1) : "");
+    if (blk.offsetWidth < SEG_LABEL_MIN) blk.classList.add("narrow");   // className 重建后补回刻度态
     if (state.selRange && state.selRange.idx === idx) blk.classList.add("sel");
     if (_playingIdx === idx) blk.classList.add("playing");
   }
@@ -1185,6 +1187,18 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
 
   // 波形下方：依时间对齐的字幕区块（Suno 式，可点击 seek）
   //   点击走 #seg-strip 容器委托（数千段时不再逐块挂 listener）。
+  //   区块窄到放不下可读文字时收成「刻度」（只留色块 + title 悬停）：真实 VAD 分段
+  //   常在 1~2 秒，70 秒音频就有 37 块，逐块只剩一个字母时整条时间轴全是噪音。
+  //   阈值按像素定（随窗口宽度变化由 ResizeObserver 重新判定），不用容器查询——
+  //   文字是裸文本节点，查询容器没法只对自己的匿名文本盒设样式。
+  const SEG_LABEL_MIN = 44;          // px：小于此宽度隐藏文字（7px 内边距 ×2 + 至少 2 个汉字）
+  let _segRO = null;
+  function markNarrowSegBlocks() {
+    const host = $("#seg-strip");
+    if (!host || !_blockEls.length) return;
+    const widths = _blockEls.map(b => b.offsetWidth);      // 先集中读、后集中写：避免逐块强制布局
+    _blockEls.forEach((b, i) => b.classList.toggle("narrow", widths[i] < SEG_LABEL_MIN));
+  }
   function renderSegStrip(segments, dur) {
     let host = $("#seg-strip");
     if (!host) { host = document.createElement("div"); host.id = "seg-strip"; host.className = "seg-strip"; $(".wave-panel").appendChild(host); }
@@ -1202,6 +1216,11 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
       _blockEls.push(blk);
     });
     if (state.selRange && _blockEls[state.selRange.idx]) _blockEls[state.selRange.idx].classList.add("sel");
+    markNarrowSegBlocks();
+    if (!_segRO && window.ResizeObserver) {                // 窗口缩放 / 界面缩放后重新判定刻度态
+      _segRO = new ResizeObserver(() => markNarrowSegBlocks());
+      _segRO.observe(host);
+    }
   }
 
   // ══ 字幕卡渲染：稠密（≤ RENDER_THRESHOLD）与虚拟窗口（> 阈值）双路径 ══
@@ -1210,7 +1229,7 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   //   窗口计算与高度模型在 STTUtil.createVirtualWindow（Node 可单测），
   //   滚动经 rAF 节流差量挂载/卸载；模型高度含卡片间距（实测 offsetHeight+GAP）。
   const RENDER_THRESHOLD = 400;   // 段数分叉阈值：≤ 走全量路径，> 走虚拟窗口
-  const SUB_GAP = 7;              // 卡片间距：与 css .subs gap / .subs.virtual margin 等值
+  const SUB_GAP = 0;              // 卡片间距：账本行以发丝线相邻，与 css .subs gap / .subs.virtual margin 等值（0）
   const SUB_DEFAULT_H = 64;       // 未实测段的估算卡高（含间距）
   let _virtualMode = false;       // 当前字幕列表是否虚拟窗口模式
   let _vwin = null;               // STTUtil.createVirtualWindow 实例（虚拟模式）
@@ -1259,7 +1278,8 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     const cls = "sub-card" + (s.speaker ? " spkc-" + (((s.speaker - 1) % 3) + 1) : "")
       + (state.mergeSel.has(idx) ? " msel" : "");
     const spk = s.speaker ? `<span class="chip spk-${((s.speaker - 1) % 3) + 1}" data-act="spk" title="${T("file.spkSwitchHint", "点击切换此行的说话者")}">${STTUtil.escapeHtml(spkDisplay(s.speaker))}</span>` : "";
-    return `<div class="${cls}" data-idx="${idx}" data-seg="${idx}"><span class="tc">${STTUtil.fmtClock(s.start)} → ${STTUtil.fmtClock(s.end)}</span>
+    // 时间码两行右对齐（起 / 止）：账本行的「读数」列
+    return `<div class="${cls}" data-idx="${idx}" data-seg="${idx}"><span class="tc"><b>${STTUtil.fmtClock(s.start)}</b><span>${STTUtil.fmtClock(s.end)}</span></span>
       <div class="body"><div class="spk">${spk}</div><div class="txt">${segTextHtml(s, idx)}</div></div>
       <button class="sub-edit" data-act="edit" title="${T("edit.line", "编辑此行")}" aria-label="${T("edit.line", "编辑此行")}">
         <svg class="ico-pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -2050,8 +2070,9 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     const s = await API.getSettings();
     $("#set-scale").value = String(s.scale);
     applyScale(s.scale);
-    segSet("#set-format", s.format); segSet("#set-theme", s.theme || "light");
-    applyTheme(s.theme || "light");                 // 启动即套用深/浅色
+    // 外观默认深色（与 css :root 默认 token、后端 get_settings 默认值一致）
+    segSet("#set-format", s.format); segSet("#set-theme", s.theme || "dark");
+    applyTheme(s.theme || "dark");             // 启动即套用深/浅色
     $("#set-mirror").value = s.mirror || "";
     $("#set-ffmpeg").value = s.ffmpeg || "";
     $("#set-model-dir").value = s.modelDir || "";
@@ -2077,13 +2098,20 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
     return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
   }
   function applyTheme(t) {
-    document.documentElement.dataset.theme = resolveTheme(t);   // 实际 light/dark
-    document.documentElement.dataset.themePref = t;             // 原始偏好
+    const paint = () => {                                 // 把当前解析结果写到 <html> 与 theme-color
+      const actual = resolveTheme(t);
+      document.documentElement.dataset.theme = actual;    // 实际 light/dark
+      // theme-color：浏览器标签页 / Edge --app 窗口的标题栏随主题走（原生窗口自绘标题栏用不到）
+      const meta = document.getElementById("meta-theme");
+      if (meta) meta.content = actual === "dark" ? "#0E0F11" : "#F3F4F6";   // = css --bg-1（顶栏底色）
+    };
+    paint();
+    document.documentElement.dataset.themePref = t;       // 原始偏好
     if (window.matchMedia) {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       if (_mqHandler) { try { mq.removeEventListener("change", _mqHandler); } catch (e) {} _mqHandler = null; }
-      if (t === "system") {
-        _mqHandler = () => { document.documentElement.dataset.theme = resolveTheme("system"); };
+      if (t === "system") {                               // 只有「跟随系统」才需要听 OS 变化
+        _mqHandler = paint;
         try { mq.addEventListener("change", _mqHandler); } catch (e) {}
       }
     }
@@ -2281,6 +2309,9 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
       state.REC.recStart = Date.now();      // 真实时间轴基准：段起止=录音内的真实秒数
       API.recordState(true);          // 同步后端：录音中 → 关窗需确认
       $("#rec-btn").classList.add("recording");
+      // 其他页的顶栏「录制」标签亮录制红点（appCore 只管 class，呈现交给 CSS）
+      const navRec = document.querySelector('.nav-item[data-view="record"]');
+      if (navRec) navRec.classList.add("rec-live");
       const lw = $("#rec-live-wave"); lw.hidden = false;
       lw.innerHTML = Array.from({ length: 28 }, () => `<div class="b" style="height:4px"></div>`).join("");
       $("#rec-timer").textContent = "00:00";
@@ -2378,6 +2409,8 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   }
   function stopRec() {
     state.REC.on = false; $("#rec-btn").classList.remove("recording");
+    const navRec = document.querySelector('.nav-item[data-view="record"]');
+    if (navRec) navRec.classList.remove("rec-live");
     API.recordState(false);         // 同步后端：录音已结束
     if (state.REC.raf) cancelAnimationFrame(state.REC.raf);
     clearInterval(state.REC.timer);
@@ -2509,7 +2542,11 @@ export function boot() {
   _txtInput.addEventListener("change", () => {
     const f = _txtInput.files && _txtInput.files[0]; if (!f) return;
     const r = new FileReader();
-    r.onload = () => { $("#hint-box").value = String(r.result || ""); };
+    // 识别提示默认折叠：读入后展开，内容才看得见
+    r.onload = () => {
+      $("#hint-box").value = String(r.result || "");
+      const disc = $("#hint-disc"); if (disc) disc.open = true;
+    };
     r.readAsText(f, "utf-8");
     _txtInput.value = "";
   });

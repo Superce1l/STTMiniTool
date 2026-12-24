@@ -221,6 +221,8 @@
     "set.themeDark": ["深色", "Dark"],
     "set.themeSystem": ["跟随系统", "System"],
     "set.lang": ["界面语言", "Language"],
+    "set.groupGeneral": ["通用", "General"],
+    "set.groupModels": ["模型与下载", "Models & downloads"],
     "set.appDesc": ["本地推理 · 数据不离开你的电脑", "Local inference · data stays on your PC"],
     "set.checkUpdate": ["检查更新", "Check update"],
     "set.checking": ["检查中…", "Checking…"],
@@ -259,6 +261,10 @@
     "dev.sampleVram": ["8.0 GB 可用", "8.0 GB free"],
     "file.karaokeTip": ["卡拉OK模式（逐字高亮）", "Karaoke (word-level highlight)"],
     "common.unknownErr": ["未知错误", "Unknown error"],
+    "win.min": ["最小化", "Minimize"],
+    "win.max": ["最大化", "Maximize"],
+    "win.restore": ["还原", "Restore"],
+    "win.close": ["关闭", "Close"],
   };
 
   function idx() { return LOCALE === "en" ? 1 : 0; }

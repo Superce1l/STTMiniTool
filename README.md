@@ -8,16 +8,25 @@
 > 的本地改进分支（fork 起点 v2.0.0）。上游的繁体中文界面、批量识别、端点服务等内容在本分支中
 > 已按需移除或替换。本仓库地址：https://github.com/Superce1l/STTMiniTool
 >
-> 当前版本 **v2.5.2** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
+> 当前版本 **v2.5.3** · [下载最新版](https://github.com/Superce1l/STTMiniTool/releases/latest) · [版本历史](#版本历史)
 
 ---
 
 ## 界面预览
 
+窗口顶栏由界面自绘（空白处拖动、双击最大化，右侧最小化 / 最大化 / 关闭），深浅主题下都没有系统标题栏；
+应用图标与顶栏品牌标记是同一几何。
+
 **音频转字幕** —— 拖入音频（或视频），设置语言、说话者分离、时间轴对齐即可开始：
 
 <p align="center">
   <img src="readme/audio-tab.png" width="720" alt="音频转字幕界面">
+</p>
+
+**识别结果**（实机截图）—— 真实波形、播放头与分段刻度钉在顶部；下方为逐行台账，说话者以色条与标签区分，点行即选中区间、悬停出「编辑 / 拆分」：
+
+<p align="center">
+  <img src="readme/audio-result.png" width="720" alt="识别结果：真实波形、分段刻度与逐行字幕台账">
 </p>
 
 **录制转换**（含实时出字延迟提示）与 **模型与设备**（系统自检 / 设备 / 推理引擎）：
@@ -30,7 +39,7 @@
 **模型选择与推理加速版本** 与 **设置**：
 
 <p align="center">
-  <img src="readme/accel-tab.png" width="48%" alt="模型选择、检查明细与推理加速版本（CUDA/Vulkan/CPU）">
+  <img src="readme/accel-tab.png" width="48%" alt="模型选择与推理加速版本（CUDA / Vulkan / CPU，按显卡给出推荐）">
   <img src="readme/settings-tab.png" width="48%" alt="设置界面">
 </p>
 
@@ -148,7 +157,7 @@
 | **HuggingFace 镜像站** | 下载较慢时可改用镜像（如 hf-mirror.com）|
 | **FFmpeg 路径** | 处理视频音轨用；留空＝自动检测／需要时下载 |
 | **时间轴对齐精度** | 卡拉OK逐字对齐模型（Qwen3-ForcedAligner-0.6B）的量化档：Q4／Q5 默认／Q8／F16；切换后重新「下载并加载模型」生效 |
-| **外观主题** | 浅色／深色／跟随系统 |
+| **外观主题** | 深色（默认）／浅色／跟随系统 |
 | **界面语言** | 简体中文／English |
 
 > VAD 灵敏度与每段最长秒数已自动化（无设置项）：前者在默认阈值未检出人声时
@@ -276,25 +285,23 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 
 ## 版本历史
 
-当前版本 **v2.5.2**（[发行说明](docs/release-notes-v2.5.2.md) ·
-[GitHub Release](https://github.com/Superce1l/STTMiniTool/releases/tag/v2.5.2)）：
-新增 FireRedASR2-AED + 移除 OpenAI Whisper 系列。
+当前版本 **v2.5.3**（[发行说明](docs/release-notes-v2.5.3.md) ·
+[GitHub Release](https://github.com/Superce1l/STTMiniTool/releases/tag/v2.5.3)）：
+界面重设计「仪器台」+ 新程序图标 + 自绘标题栏。
 
-- 🆕 **新增模型 FireRedASR2-AED**（CrispASR 核心，Q4／Q8／F16）：普通话／英语／
-  20+ 中文方言与中英混说，Mandarin CER 3.05%（官方评测优于 Qwen3-ASR-1.7B）；
-  字级时间轴靠对齐器、标点靠 FireRedPunc，二者随模型自动下载；英文全大写输出
-  自动还原大小写；语言选择与「识别提示」对它无效；速度约为 Qwen3-ASR 的一半
-  （250 秒音频 70 秒 vs 33 秒）；
-- 🗑️ **移除 OpenAI Whisper 系列**：停在 Whisper 的设置启动时自动改选
-  Qwen3-ASR-1.7B（量化沿用，没有则 Q4）；CLI `--profile whisper` 去掉；
-  已下载的 `ggml-*.bin` 不自动删除；
-- ⏱️ **长音频不再被看门狗误杀**：FireRedASR2 解码期间不输出任何内容，原先
-  「180 秒无输出即挂死」会终止约 10 分钟以上的转录——上限改为按时长放宽，
-  进度条改按时长估算（740 秒音频实测 197 秒跑完）；
-- 🔧 **接入时处理掉的坑**：切片接缝的重复短语（改零重叠）、标点与语言识别模型
-  不显式指定就自行联网下载、FireRedPunc 残档被放行、FireRedASR2-LLM 被误判；
-- 🧪 **测试** 341 → 361 例；实机在 CrispASR 核心 0.8.58 与 0.8.60 各验证一遍，
-  冻结包 onedir／onefile 的命令行与窗口实例均已实测（范围与未测项见发行说明）。
+- 🎨 **界面「仪器台」**：冷灰石墨的仪器面板——顶栏导航 rail、取景框式拖放区 + 规格行、
+  账本式字幕行（起止时间码两行右对齐）、模型页两栏、设置页纯行列表；**深色改为默认
+  主题**，浅色「冷白」与「跟随系统」在 设置 → 外观主题（已选浅色的不受影响）；
+- 🖼️ **新程序图标**：石墨圆角底 + 四根胶囊竖条（最高一根冷光青），与顶栏品牌标记同一
+  几何；任务栏 / Alt+Tab / 窗口 / 标签页图标一并更新；
+- 🪟 **自绘标题栏**：原生窗口不再带系统标题栏（Win10 上系统标题栏没法单独配色，深色
+  主题下总顶一条白）——顶栏空白处拖动、双击最大化，右侧最小化 / 最大化 / 关闭；四边
+  缩放、阴影、Win + 方向键贴边分屏、Alt+Space、Alt+F4 仍是原生行为；浏览器 / Edge
+  fallback 窗口不显示按钮；
+- 🐛 **修复**：模型页改选另一核心后顶栏状态点立即翻「待切换」；无标题栏窗口最大化盖住
+  任务栏、还原后窗口自己撑大一圈、浅色主题顶边一条黑条、启动先闪一下系统标题栏；
+- 🧪 **测试** 361 → 373 例；实机在 150% 与 100% 两种缩放下各验一遍（范围与未测项见
+  发行说明；**冻结包本版尚未重新打包验证**）。
 
 更早的版本见 [GitHub Releases](https://github.com/Superce1l/STTMiniTool/releases)
 与 `docs/` 下各版的 `release-notes-*.md`。
@@ -304,15 +311,16 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
 ## 项目结构
 
 ```
-app_webview.py          # 唯一入口：原生 WebView2 窗口 + 本机 HTTP server（关闭确认/屏幕适配）
+app_webview.py          # 唯一入口：原生 WebView2 窗口（去系统标题栏、程序图标、最大化不盖任务栏）+ 本机 HTTP server（关闭确认/屏幕适配）
 webview_server.py       # 本机 stdlib HTTP server（serve webview/ + /api，SSE 推送，请求校验）
-webview_backend.py      # WebView 后端逻辑（模型目录、热切换加载、设置、历史、队列协调）
+webview_backend.py      # WebView 后端逻辑（模型目录、热切换加载、设置、历史、队列协调、窗口动作）
 webview/                # 前端（HTML / CSS / ESM，i18n：简中 / English，宽度自适应）
   index.html            #   bridge.js / i18n.js 经典脚本 + <script type="module" src="js/main.js">
   js/main.js            #   ESM 入口：import 编排（state → util → views → appCore）+ boot()
   js/state.js           #   跨视图共享可变状态容器（curSegs / speakerNames / REC / 搜索 / 合并…）
   js/util.js            #   纯工具（DOM 简写 / 字幕时间格式 / 撤销栈 / 虚拟窗口 / 卡拉OK游标）
   js/appCore.js         #   应用核心：音频页、字幕编辑与渲染、波形、录制、设置、历史
+  js/windowControls.js  #   自绘标题栏：顶栏拖动 / 双击最大化 / 最小化·最大化·关闭按钮（仅原生窗口）
   js/views/modelView.js #   模型页视图（自检 / 引擎与模型选择 / 加速版本 / 加载协调）
   js/bridge.js          #   QwenAPI 桥（web 回溯 HTTP+SSE / mock 展示模式；含请求超时）
   js/i18n.js            #   双语词典与 data-i18n 应用
@@ -330,7 +338,7 @@ slicing.py              # 长音频切片纯函数层（切片计划/合并去�
 model_catalog.py        # 模型目录元数据（引擎→模型→settings patch；CLI --profile 同源）
 transcription_service.py# 转录编排 mixin（WebBackend 继承：单片/切片/ffmpeg 就绪）
 transcription_queue.py  # 转录队列（单 worker FIFO；暂停/恢复、进度、结果；事件经 SSE 推送）
-tests/                  # 单元测试 361 例（unittest；python -m unittest discover -s tests）
+tests/                  # 单元测试 373 例（unittest；python -m unittest discover -s tests）
 fa_aligner.py           # ForcedAligner 字级时间轴（OpenVINO 卡拉OK逐字用，调 chatllm main.exe）
 diarize.py              # 说话者分离引擎（外部 ONNX，不依赖 torch）
 audio_io.py             # 音频读取（16k mono，零 librosa/numba）
@@ -342,7 +350,7 @@ proc_guard.py           # Windows Job Object：主进程退出连带终止子进
 version.py              # 版本单一事实来源
 build_webview.bat       # PyInstaller 双格式打包（onedir + onefile，各自出发行 zip；不同捆 CrispASR）
 motw_unblock.py         # 启动自清 Mark-of-the-Web（onedir 发行版必需）
-assets/make_icon.py     # 图标生成（SVG → PNG/ICO，语音转文字图标）
+assets/make_icon.py     # 图标生成（纯 Pillow：assets/icon.ico / icon.png 与 webview/favicon.*，品牌四竖条）
 scripts/fetch_fonts.py  # 取界面字体到本地（webview/fonts/ + css/fonts.css；需联网，仅标准库）
 pyproject.toml          # ruff / mypy 工具链配置（CI 分级门禁）
 requirements-lock.txt   # 依赖锁定版本（可复现构建）
@@ -365,7 +373,7 @@ pip install -r requirements.txt        # 或 requirements-lock.txt（精确锁�
 python app_webview.py          # 启动 WebView 界面
 ```
 
-运行测试（361 例，无需模型即可跑绝大部分）：
+运行测试（373 例，无需模型即可跑绝大部分）：
 
 ```bash
 python -m unittest discover -s tests

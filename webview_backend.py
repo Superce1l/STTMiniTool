@@ -13,6 +13,7 @@ ASREngine。不依赖 pywebview，也不依赖 HTTP —— 可被 webview_server
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import threading
@@ -134,6 +135,7 @@ class WebBackend(TranscribeService):
         self._recording = False          # 前端录音进行中（由 /api/record-state 同步）
         self._on_event = on_event
         self._theme_cb = None            # 主题变更回调（app_webview 用来同步窗口标题栏深浅）
+        self._win_ctrl = None            # 自绘标题栏的窗口控制器（None = 不是原生窗口）
         self._lock = threading.Lock()          # 转录/加载互斥（整个引擎调用期间被持有）
         self._load_gate = threading.Lock()     # start_load 的 check-and-set（非重入，短持有）
         self._transcribe_gate = threading.Lock()  # transcribe 忙碌 check-and-set（非重入）
@@ -1061,6 +1063,7 @@ class WebBackend(TranscribeService):
         backend = self._BACKENDS.get(int(idx) if str(idx).isdigit() else 0, "openvino")
         label = self._backend_label(backend)
         self._persist_backend(backend)
+        self._emit_status()
         active = getattr(self, "_active_backend", "openvino")
         if backend == active:
             return {"ok": True, "backend": backend, "restartRequired": False,
@@ -1071,6 +1074,14 @@ class WebBackend(TranscribeService):
 
     def _persist_backend(self, backend: str):
         self.settings.update({"backend": backend})
+
+    def _emit_status(self):
+        """选择一持久化就推一次 status：顶栏状态点据此立刻翻成「待切换」等，
+        而不是等下一次加载事件才刷新（实机：选了另一核心后状态点还亮着「模型已就绪」）。"""
+        try:
+            self._emit("status", {"modelReady": bool(getattr(self.engine, "ready", False))})
+        except Exception:
+            pass
 
     def get_model_options(self) -> dict:
         """核心/模型阶层 + 目前选择 + 每模型对应架构标签（前端渲染下拉用）。"""
@@ -1122,6 +1133,7 @@ class WebBackend(TranscribeService):
         note = self._note_for(model_label)
         if note:                          # 模型提示 → 一并提醒
             msg += "\n" + note
+        self._emit_status()
         return {
             "ok": True, "core": core_label, "model": model_label,
             "backend": backend, "arch": arch, "restartRequired": False,
@@ -1227,6 +1239,7 @@ class WebBackend(TranscribeService):
         if variant not in variants:
             return {"ok": False, "message": f"未知的加速版本：{variant}"}
         self._persist_setting("crisp_variant", variant)
+        self._emit_status()
         meta = variants[variant]
         installed = installed_crispasr_info(self._crispasr_dir())
         fresh = (installed.get("version") == _CRISPASR_VERSION
@@ -1465,7 +1478,7 @@ class WebBackend(TranscribeService):
             "format": s.get("output_format", "srt"),
             "mirror": s.get("hf_mirror", ""),
             "ffmpeg": s.get("ffmpeg_path", ""),
-            "theme": s.get("appearance", "light"),
+            "theme": s.get("appearance", "dark"),   # 外观默认深色（设计系统「仪器台」主视觉；与 css :root 默认 token 一致）
             "uiLang": s.get("ui_lang", "简体中文"),
             # FA 对齐器量化档（CrispASR 核心；q4/q5/q8/f16，bf16 视同 f16）
             "faQuant": s.get("crisp_fa_quant", "q5"),
@@ -1562,9 +1575,61 @@ class WebBackend(TranscribeService):
         """由 app_webview 注册：theme 变更时调用 cb(theme_str) 同步窗口标题栏深浅。"""
         self._theme_cb = cb
 
+    # ── 自绘标题栏（原生 WebView 窗口）──────────────────────────
+    #   原生窗口没有系统标题栏，页面顶栏兼任：最小化 / 最大化 / 关闭 / 拖动经
+    #   GET/POST /api/window 到这里，再交给 app_webview 登记的窗口控制器。
+    #   没有控制器（浏览器标签页、Edge fallback、局域网端点）→ native=False，
+    #   页面据此不显示那三个窗口按钮。
+    def set_window_controller(self, ctrl):
+        """由 app_webview 在开窗前注册：控制器提供 info / begin_drag / move /
+        minimize / toggle_maximize / close。"""
+        self._win_ctrl = ctrl
+
+    def window_info(self) -> dict:
+        ctrl = getattr(self, "_win_ctrl", None)
+        if ctrl is None:
+            return {"native": False, "maximized": False}
+        try:
+            return ctrl.info()
+        except Exception as e:
+            return {"native": False, "maximized": False, "error": str(e)}
+
+    @staticmethod
+    def _finite(body: dict, key: str) -> float:
+        """JSON 里的数字字段：非有限值（NaN / inf）、字符串一律当 0，并夹在 ±1e4
+        （一次拖动增量不该有上万像素，防止把窗口甩到屏幕外找不回来）。"""
+        try:
+            v = float(body.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(v):
+            return 0.0
+        return max(-1e4, min(1e4, v))
+
+    def window_action(self, body: dict) -> dict:
+        body = body or {}
+        ctrl = getattr(self, "_win_ctrl", None)
+        if ctrl is None:
+            return {"ok": False, "native": False, "error": "not a native window"}
+        action = str(body.get("action", "") or "")
+        try:
+            if action == "drag-start":
+                return ctrl.begin_drag(self._finite(body, "x"), self._finite(body, "y"))
+            if action == "move":
+                return ctrl.move(self._finite(body, "dx"), self._finite(body, "dy"))
+            if action == "minimize":
+                return ctrl.minimize()
+            if action == "toggle-max":
+                return ctrl.toggle_maximize()
+            if action == "close":
+                return ctrl.close()
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "unknown action"}
+
     def persisted_theme(self) -> str:
-        """目前持久化的外观设置（light/dark/system），供窗口层决定初始标题栏。"""
-        return self._settings_raw().get("appearance", "light") or "light"
+        """目前持久化的外观设置（light/dark/system），供窗口层决定初始标题栏。默认深色。"""
+        return self._settings_raw().get("appearance", "dark") or "dark"
 
     def _persist_setting(self, key: str, value):
         """写单个设置键到 settings.json（保留其他键）。"""

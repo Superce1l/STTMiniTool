@@ -320,6 +320,17 @@
       return MOCK.health;
     },
 
+    // 自绘标题栏（原生 WebView 窗口）：顶栏的最小化 / 最大化 / 关闭 / 拖动。
+    // 浏览器与 mock 没有原生窗口 → native=false，调用一律回 ok=false（页面不显示按钮）。
+    async getWindowInfo() {
+      if (MODE === "web") { try { return await apiGet("/api/window", { timeoutMs: 4000 }); } catch (e) {} }
+      return { native: false, maximized: false };
+    },
+    async windowAction(action, extra) {
+      if (MODE !== "web") return { ok: false, native: false };
+      return apiPost("/api/window", Object.assign({ action }, extra || {}), { timeoutMs: 4000 });
+    },
+
     async getSettings() {
       if (MODE === "web") return apiGet("/api/settings");
       return MOCK.settings;
@@ -393,7 +404,7 @@
   const MOCK = {
     cancelled: false,
     status: { modelReady: true, backend: "GPU · CRISPASR（Vulkan）", device: "NVIDIA GeForce RTX", version: "webview 0.1", appName: "语音识别小工具", hasAnyModel: false, selectedReady: false },
-    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "light", uiLang: "简体中文", faQuant: "q5", tlsInsecure: false },
+    settings: { scale: 100, format: "srt", vocab: "off", mirror: "", ffmpeg: "", theme: "dark", uiLang: "简体中文", faQuant: "q5", tlsInsecure: false },
     accel: {
       ok: true, applicable: true, engine: "crispasr",
       selected: "vulkan", recommended: "vulkan",

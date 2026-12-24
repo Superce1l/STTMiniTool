@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STTMiniTool · 改版原型「仪器台」</title>
+<!-- 设计原型（纯静态，不连后端）。字体直接复用 webview/css/fonts.css 的内置字体，
+     不新增任何资源。右下角虚线工具条仅用于切换主题 / 页面状态，不属于设计本身。 -->
+<link rel="stylesheet" href="../../webview/css/fonts.css">
+<style>
+/* ════════════════════════════════════════════════════════════
+   令牌（Tokens）
+   结构 = 墨色（ink），活动 = 冷光（signal），状态 = 语义色（ok/warn/err/live）。
+   全站只有这几种颜色来源；组件一律走 var()。
+   ════════════════════════════════════════════════════════════ */
+:root{
+  --bg-0:#08090A;  /* 最深层：标题栏 / 录制台 */
+  --bg-1:#0E0F11;  /* 应用底 */
+  --bg-2:#141518;  /* 浮起面：吸顶波形台、面板、输入 */
+  --bg-3:#1B1D21;  /* hover */
+  --bg-4:#24272C;  /* pressed / active */
+  --line:#1F2126;  /* 发丝线 */
+  --line-2:#2D3036;/* 控件描边 */
+  --ink:#ECEEF1;   /* 主文字 */
+  --ink-2:#B8BDC5; /* 次文字 */
+  --muted:#82888F; /* 弱文字 */
+  --faint:#5A6068; /* 最弱 */
+  --signal:#7DD5F2;/* 冷光信号：唯一彩色，只给“正在发生”的东西 */
+  --signal-ink:#052430;
+  --live:#F4484F; --ok:#58D9A3; --warn:#F0B45A; --err:#F06E6E;
+  --spk-1:#7DD5F2; --spk-2:#B5ADF0; --spk-3:#D8C6A6;
+  --r-xs:2px; --r-sm:4px; --r-md:8px;
+  --font-ui:"Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-disp:"Space Grotesk","Noto Sans SC","Microsoft YaHei",sans-serif;
+  --font-mono:"Space Mono","Noto Sans SC",ui-monospace,Consolas,monospace;
+  --ease:cubic-bezier(.2,.6,.2,1);
+}
+[data-theme="light"]{
+  --bg-0:#E4E6EA; --bg-1:#F3F4F6; --bg-2:#FFFFFF; --bg-3:#EAECEF; --bg-4:#DFE2E6;
+  --line:#E1E4E8; --line-2:#C9CDD3;
+  --ink:#121417; --ink-2:#3B4046; --muted:#6B7178; --faint:#A3A8AF;
+  --signal:#0B87A6; --signal-ink:#FFFFFF;
+  --live:#E03A41; --ok:#189A68; --warn:#B07516; --err:#D04343;
+  --spk-1:#0B87A6; --spk-2:#6B5BD6; --spk-3:#A07A3A;
+}
+
+/* ════════════════ 基础 ════════════════ */
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0;height:100%}
+body{background:var(--bg-1);color:var(--ink);font:400 13px/1.55 var(--font-ui);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;overflow:hidden}
+button{font-family:inherit;color:inherit;padding:0}
+::selection{background:color-mix(in srgb,var(--signal) 32%,transparent)}
+*{scrollbar-width:thin;scrollbar-color:var(--line-2) transparent}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:4px}
+::-webkit-scrollbar-track{background:transparent}
+:focus-visible{outline:1px solid var(--signal);outline-offset:2px}
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.sp{flex:1}
+.vdiv{width:1px;height:16px;background:var(--line);margin:0 4px;flex:none}
+.k{font-size:12px;color:var(--muted)}
+
+/* ════════════════ 原生标题栏（示意：DWM caption 色跟 --bg-0） ════════════════ */
+.titlebar{height:36px;display:flex;align-items:center;gap:8px;padding-left:12px;background:var(--bg-0);color:var(--muted);font-size:12px;user-select:none}
+.titlebar .mark{width:14px;height:14px;color:var(--ink-2)}
+.titlebar .win{margin-left:auto;display:flex}
+.titlebar .win span{width:46px;height:36px;display:grid;place-items:center;color:var(--muted)}
+.titlebar .win svg{width:10px;height:10px}
+.app{height:calc(100vh - 36px);display:flex;flex-direction:column}
+
+/* ════════════════ 顶栏导航（替代 88px 侧栏） ════════════════ */
+.rail{height:52px;flex:none;display:flex;align-items:center;padding:0 16px 0 20px;border-bottom:1px solid var(--line);background:var(--bg-1)}
+.brand{display:flex;align-items:center;gap:10px;padding-right:18px}
+.brand .mark{width:18px;height:18px;color:var(--ink)}
+.brand .w{font:600 13px/1 var(--font-disp);letter-spacing:.06em;color:var(--ink)}
+.brand .s{font-size:12px;color:var(--muted)}
+.brand .v{font-family:var(--font-mono);font-size:10.5px;color:var(--faint)}
+.tabs{display:flex;height:100%;margin-left:6px}
+.tab{position:relative;height:100%;padding:0 16px;border:0;background:none;color:var(--muted);font-size:13px;display:flex;align-items:center;gap:7px;cursor:pointer;transition:color .14s}
+.tab:hover{color:var(--ink-2)}
+.tab.on{color:var(--ink)}
+.tab.on::after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:2px;background:var(--ink)}
+.rail-r{margin-left:auto;display:flex;align-items:center;gap:12px;font-size:12px;color:var(--muted)}
+.rail-r .st{display:flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:11.5px;color:var(--ink-2)}
+
+/* ════════════════ 舞台与视图 ════════════════ */
+.stage{flex:1;overflow-y:auto;overflow-x:hidden}
+.view{display:none;max-width:1120px;margin:0 auto;padding:24px 32px 64px}
+.view.on{display:block}
+.view-head{display:flex;align-items:baseline;gap:14px;margin-bottom:20px}
+h1{margin:0;font:500 18px/1.3 var(--font-ui);letter-spacing:.01em;color:var(--ink)}
+.lead{margin:0;font-size:12.5px;color:var(--muted)}
+
+/* ════════════════ 通用控件 ════════════════ */
+.btn{height:32px;padding:0 14px;border-radius:var(--r-sm);border:1px solid transparent;font:500 13px/1 var(--font-ui);color:var(--ink-2);background:none;display:inline-flex;align-items:center;gap:7px;cursor:pointer;white-space:nowrap;transition:background .14s var(--ease),color .14s,border-color .14s}
+.btn svg{width:14px;height:14px}
+.btn:hover{color:var(--ink);background:var(--bg-3)}
+.btn-primary{background:var(--ink);color:var(--bg-1);border-color:var(--ink)}
+.btn-primary:hover{background:var(--ink-2);border-color:var(--ink-2);color:var(--bg-1)}
+.btn-ghost{border-color:var(--line-2)}
+.btn-ghost:hover{background:var(--bg-3);border-color:var(--muted)}
+.btn-live{border-color:color-mix(in srgb,var(--live) 50%,transparent);color:var(--live)}
+.btn-live:hover{background:color-mix(in srgb,var(--live) 12%,transparent);border-color:var(--live);color:var(--live)}
+.btn:disabled{opacity:.4;cursor:default;pointer-events:none}
+.btn-sm{height:26px;padding:0 10px;font-size:12px}
+.ib{width:28px;height:28px;border-radius:var(--r-sm);border:0;background:none;color:var(--muted);display:grid;place-items:center;cursor:pointer;transition:.14s}
+.ib svg{width:15px;height:15px}
+.ib:hover{background:var(--bg-3);color:var(--ink)}
+.ib:disabled{opacity:.35;pointer-events:none}
+.field{height:28px;display:inline-flex;align-items:center;gap:8px;padding:0 24px 0 8px;border:1px solid transparent;border-radius:var(--r-sm);font-size:13px;color:var(--ink);background:none;cursor:pointer;position:relative;white-space:nowrap;transition:border-color .14s,background .14s}
+.field::after{content:"";position:absolute;right:9px;top:calc(50% - 4.5px);width:6px;height:6px;border-right:1px solid var(--muted);border-bottom:1px solid var(--muted);transform:rotate(45deg)}
+.field.plain::after{display:none}
+.field:hover{background:var(--bg-3)}
+.field.boxed{background:var(--bg-1);border-color:var(--line-2);padding-right:28px}
+.field.boxed:hover{border-color:var(--muted);background:var(--bg-1)}
+.field.boxed.plain{padding-right:12px}
+.field.wide{min-width:220px}
+.seg{display:inline-flex;border:1px solid var(--line-2);border-radius:var(--r-sm);padding:2px;gap:2px}
+.seg button{height:26px;padding:0 12px;border:0;border-radius:3px;background:none;color:var(--muted);font:500 12px/1 var(--font-ui);cursor:pointer;transition:.14s}
+.seg button:hover{color:var(--ink-2)}
+.seg button.on{background:var(--ink);color:var(--bg-1)}
+.sw{display:inline-flex;align-items:center;gap:9px;cursor:pointer;font-size:13px;color:var(--ink-2);user-select:none}
+.sw i{width:30px;height:16px;border-radius:3px;border:1px solid var(--line-2);position:relative;transition:.16s var(--ease);flex:none}
+.sw i::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:2px;background:var(--muted);transition:.16s var(--ease)}
+.sw.on i{background:var(--ink);border-color:var(--ink)}
+.sw.on i::after{transform:translateX(14px);background:var(--bg-1)}
+.tag{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:var(--r-xs);background:var(--bg-3);color:var(--ink-2);font:500 11px/1 var(--font-ui);white-space:nowrap}
+.tag.mono{font-family:var(--font-mono);font-weight:400;letter-spacing:.02em}
+.tag.ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent)}
+.tag.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.tag.live{color:var(--live);background:color-mix(in srgb,var(--live) 12%,transparent)}
+.tag.sig{color:var(--signal);background:color-mix(in srgb,var(--signal) 12%,transparent)}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--faint);flex:none}
+.dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.err{background:var(--err)}
+.dot.live{background:var(--live)} .dot.sig{background:var(--signal)}
+.dot.ring{background:none;border:1px solid var(--muted)}
+.sec{display:flex;align-items:center;gap:10px;margin:26px 0 10px;min-height:26px}
+.sec .n{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);letter-spacing:.04em}
+.sec .t{font:600 11px/1 var(--font-ui);letter-spacing:.16em;color:var(--ink-2)}
+.sec .d{font-size:12px;color:var(--faint)}
+.list{border-top:1px solid var(--line)}
+.li{display:grid;grid-template-columns:18px minmax(0,1fr) auto auto auto;align-items:center;gap:16px;height:42px;padding:0 8px;border-bottom:1px solid var(--line);cursor:pointer;transition:background .12s}
+.li:hover{background:var(--bg-2)}
+.li svg{width:15px;height:15px;color:var(--faint)}
+.li .n{color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li .m{font-family:var(--font-mono);font-size:11px;color:var(--muted);white-space:nowrap}
+.banner{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:var(--r-sm);background:var(--bg-2);font-size:12.5px;line-height:1.6;color:var(--ink-2);border-left:2px solid var(--line-2)}
+.banner.info{border-left-color:var(--signal)} .banner.warn{border-left-color:var(--warn)}
+.banner code{font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
+
+/* ════════════════ 音频视图：取景框式拖放区 ════════════════ */
+.dz{position:relative;height:272px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:var(--bg-2);border-radius:var(--r-md);cursor:pointer;overflow:hidden}
+.dz .bars{position:absolute;inset:0;display:flex;align-items:center;gap:3px;padding:0 24px;-webkit-mask-image:radial-gradient(ellipse 44% 72% at 50% 50%,transparent 18%,#000 88%);mask-image:radial-gradient(ellipse 44% 72% at 50% 50%,transparent 18%,#000 88%)}
+.dz .bars i{flex:1;min-width:1px;background:var(--line-2);border-radius:1px;transition:background .3s}
+.dz:hover .bars i,.dz.hot .bars i{background:color-mix(in srgb,var(--line-2) 50%,var(--muted))}
+.dz .corner{position:absolute;width:14px;height:14px;border:0 solid var(--line-2);transition:all .18s var(--ease)}
+.dz .c1{left:12px;top:12px;border-left-width:1px;border-top-width:1px}
+.dz .c2{right:12px;top:12px;border-right-width:1px;border-top-width:1px}
+.dz .c3{left:12px;bottom:12px;border-left-width:1px;border-bottom-width:1px}
+.dz .c4{right:12px;bottom:12px;border-right-width:1px;border-bottom-width:1px}
+.dz:hover .corner,.dz.hot .corner{border-color:var(--signal)}
+.dz:hover .c1,.dz.hot .c1,.dz:hover .c3,.dz.hot .c3{left:8px}
+.dz:hover .c2,.dz.hot .c2,.dz:hover .c4,.dz.hot .c4{right:8px}
+.dz:hover .c1,.dz.hot .c1,.dz:hover .c2,.dz.hot .c2{top:8px}
+.dz:hover .c3,.dz.hot .c3,.dz:hover .c4,.dz.hot .c4{bottom:8px}
+.dz .idx{position:absolute;left:36px;top:13px;font-family:var(--font-mono);font-size:10px;letter-spacing:.12em;color:var(--faint)}
+.dz .foot{position:absolute;left:36px;bottom:11px;font-size:11px;color:var(--faint)}
+.dz .t{position:relative;font-size:22px;letter-spacing:.06em;color:var(--ink)}
+.dz .t b{font-weight:500;border-bottom:1px solid var(--line-2);transition:border-color .14s}
+.dz:hover .t b{border-color:var(--muted)}
+.dz .s{position:relative;font-family:var(--font-mono);font-size:11px;letter-spacing:.14em;color:var(--muted)}
+.dz .s em{font-style:normal;color:var(--faint);margin:0 7px}
+
+/* 参数行：像读一行规格 */
+.spec-row{display:flex;align-items:center;gap:2px;margin-top:14px;min-height:36px;flex-wrap:wrap}
+.spec{display:flex;align-items:center;gap:8px;padding:0 16px;border-left:1px solid var(--line)}
+.spec:first-child{padding-left:0;border-left:0}
+.spec .k{font-size:12px;color:var(--muted);white-space:nowrap}
+.spec .v{font-family:var(--font-mono);font-size:12px;color:var(--ink-2)}
+.recflag{display:inline-flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
+.recflag.on{color:var(--live)}
+
+/* 识别提示：折叠 */
+.disc{margin-top:14px;border-top:1px solid var(--line)}
+.disc summary{list-style:none;display:flex;align-items:center;gap:10px;height:44px;cursor:pointer;font-size:13px;color:var(--ink-2)}
+.disc summary::-webkit-details-marker{display:none}
+.disc summary .k{color:var(--faint)}
+.disc summary .plus{margin-left:auto;width:20px;height:20px;display:grid;place-items:center;color:var(--muted);transition:transform .18s var(--ease)}
+.disc[open] summary .plus{transform:rotate(45deg)}
+.disc textarea{width:100%;min-height:96px;margin-bottom:16px;padding:10px 12px;border:1px solid var(--line-2);border-radius:var(--r-sm);background:var(--bg-2);color:var(--ink);font:400 13px/1.7 var(--font-ui);resize:vertical;outline:none}
+.disc textarea:focus{border-color:var(--signal)}
+.disc textarea::placeholder{color:var(--faint)}
+
+/* 文件条（已选文件） */
+.filebar{display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;background:var(--bg-2);border-radius:var(--r-md)}
+.filebar svg{width:16px;height:16px;color:var(--muted)}
+.filebar .n{font-size:14px;font-weight:500;color:var(--ink)}
+.filebar .m{font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
+
+/* 队列 */
+.qhead{display:flex;align-items:center;gap:10px;margin:26px 0 6px;min-height:26px}
+.qhead .qs{font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
+.qrow{display:grid;grid-template-columns:22px minmax(0,1.3fr) 104px minmax(0,1fr) 44px 96px;align-items:center;gap:14px;height:40px;padding:0 8px;border-bottom:1px solid var(--line);position:relative;font-size:12.5px;transition:background .12s}
+.qrow:first-of-type{border-top:1px solid var(--line)}
+.qrow:hover{background:var(--bg-2)}
+.qrow .qi{font-family:var(--font-mono);font-size:10.5px;color:var(--faint)}
+.qrow .qn{color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qs{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+.qs i{width:6px;height:6px;border-radius:50%;background:var(--faint)}
+.qrow.running .qs{color:var(--ink)} .qrow.running .qs i{background:var(--signal)}
+.qrow.done .qs i{background:var(--ok)}
+.qrow.failed .qs{color:var(--err)} .qrow.failed .qs i{background:var(--err)}
+.qrow.paused .qs{color:var(--warn)} .qrow.paused .qs i{background:var(--warn)}
+.qrow.queued .qs i{background:none;border:1px solid var(--muted)}
+.qrow .qnote{font-family:var(--font-mono);font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrow .qp{font-family:var(--font-mono);font-size:11px;color:var(--ink-2);text-align:right}
+.qrow .qa{display:flex;justify-content:flex-end;gap:2px;opacity:0;transition:opacity .12s}
+.qrow:hover .qa,.qrow.running .qa{opacity:1}
+.qrow .qbar{position:absolute;left:0;bottom:-1px;height:2px;background:var(--signal)}
+
+/* ════════════════ 波形台（吸顶） ════════════════ */
+.console{position:sticky;top:0;z-index:5;margin-top:14px;padding:8px 14px 12px;background:var(--bg-2);border-radius:var(--r-md)}
+.c-top{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.tp{width:32px;height:32px;border-radius:50%;border:1px solid var(--line-2);background:none;color:var(--ink-2);display:grid;place-items:center;cursor:pointer;transition:.14s}
+.tp svg{width:13px;height:13px}
+.tp:hover{background:var(--bg-3);color:var(--ink)}
+.tp.pri{background:var(--ink);border-color:var(--ink);color:var(--bg-1)}
+.tp.pri:hover{background:var(--ink-2);border-color:var(--ink-2)}
+.tp.sq{width:28px;height:28px;border-radius:var(--r-sm)}
+.tp.sq.on{border-color:var(--signal);color:var(--signal)}
+.tc{margin-left:8px;font-family:var(--font-mono);font-size:12px;color:var(--ink)}
+.tc span{color:var(--faint)}
+.c-tools{margin-left:auto;display:flex;align-items:center;gap:4px}
+.srch{display:flex;align-items:center;height:28px;border:1px solid var(--line-2);border-radius:var(--r-sm);padding-left:8px;color:var(--muted)}
+.srch svg{width:13px;height:13px}
+.srch input{width:120px;height:100%;border:0;background:none;outline:none;color:var(--ink);font:400 12.5px var(--font-ui);padding:0 6px}
+.srch .cnt{font-family:var(--font-mono);font-size:11px;color:var(--signal);padding:0 4px}
+.srch .ib{width:22px;height:22px;margin:2px 2px 2px 0}
+.srch .ib svg{width:12px;height:12px}
+.wave-wrap{position:relative;margin-top:20px}
+.wave{position:relative;height:76px;display:flex;align-items:center;gap:2px;cursor:pointer}
+.wave .b{flex:1 1 0;min-width:1px;background:var(--line-2);border-radius:1px}
+.wave .b.played{background:var(--ink-2)}
+.wave-sel{position:absolute;top:0;bottom:0;background:color-mix(in srgb,var(--signal) 18%,transparent);border-left:1px solid color-mix(in srgb,var(--signal) 60%,transparent);border-right:1px solid color-mix(in srgb,var(--signal) 60%,transparent);pointer-events:none}
+.playhead{position:absolute;top:-4px;bottom:-4px;width:1px;background:var(--signal);pointer-events:none}
+.playhead::before{content:attr(data-t);position:absolute;top:-15px;left:0;font-family:var(--font-mono);font-size:10px;line-height:1;color:var(--signal);white-space:nowrap}
+.ruler{position:relative;height:16px;margin-top:4px;font-family:var(--font-mono);font-size:10px;color:var(--faint)}
+.ruler i{position:absolute;top:0;width:1px;height:5px;background:var(--line-2)}
+.ruler i.mi{height:3px;background:var(--line)}
+.ruler b{position:absolute;top:7px;transform:translateX(-50%);font-weight:400}
+.ruler .end{position:absolute;right:0;top:7px;transform:none}
+.segstrip{position:relative;height:26px;margin-top:4px}
+.segb{position:absolute;top:0;height:26px;padding:0 8px;line-height:26px;font-size:11px;color:var(--ink-2);background:var(--bg-3);border-left:1px solid var(--bg-2);border-right:1px solid var(--bg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:background .12s}
+.segb:hover{background:var(--bg-4);color:var(--ink)}
+.segb.sel{background:color-mix(in srgb,var(--signal) 18%,var(--bg-3));color:var(--ink);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--signal) 60%,transparent)}
+
+/* 说话者标签 */
+.chips{display:flex;align-items:center;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border-radius:var(--r-xs);font-size:12px;color:var(--ink-2);cursor:text;transition:background .12s}
+.chip:hover{background:var(--bg-3);color:var(--ink)}
+.chip i{width:6px;height:6px;border-radius:50%}
+.chip.s1 i{background:var(--spk-1)} .chip.s2 i{background:var(--spk-2)} .chip.s3 i{background:var(--spk-3)}
+.chip.add{color:var(--muted);cursor:pointer}
+
+/* ════════════════ 字幕账本（替代卡片） ════════════════ */
+.ledger{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.lrow{display:grid;grid-template-columns:84px minmax(0,1fr) 64px;gap:0 18px;padding:10px 0 10px 14px;border-bottom:1px solid var(--line);position:relative;transition:background .12s}
+.lrow::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:2px;background:transparent;transition:background .12s}
+.lrow.s1::before{background:color-mix(in srgb,var(--spk-1) 50%,transparent)}
+.lrow.s2::before{background:color-mix(in srgb,var(--spk-2) 50%,transparent)}
+.lrow.s3::before{background:color-mix(in srgb,var(--spk-3) 50%,transparent)}
+.lrow:hover{background:var(--bg-2)}
+.lrow.sel{background:var(--bg-2)}
+.lrow.sel::before{background:var(--signal)}
+.lrow.play .ltc b{color:var(--signal)}
+.ltc{display:flex;flex-direction:column;align-items:flex-end;padding-top:4px;font-family:var(--font-mono);font-size:11.5px;line-height:1.5;color:var(--ink-2)}
+.ltc span{color:var(--faint);font-size:10.5px}
+.lb{min-width:0}
+.lspk{display:inline-flex;align-items:center;gap:6px;font-size:11px;letter-spacing:.08em;color:var(--muted);margin-bottom:1px;cursor:text}
+.lspk:hover{color:var(--ink-2)}
+.lspk i{width:6px;height:6px;border-radius:50%}
+.s1 .lspk i{background:var(--spk-1)} .s2 .lspk i{background:var(--spk-2)} .s3 .lspk i{background:var(--spk-3)}
+.ltxt{font-size:14px;line-height:1.75;color:var(--ink)}
+.ltxt mark{background:color-mix(in srgb,var(--signal) 24%,transparent);color:inherit;border-radius:2px;padding:0 1px}
+.ltxt mark.cur{background:var(--signal);color:var(--signal-ink)}
+.ltxt .caret{display:inline-block;width:2px;height:1em;vertical-align:-.15em;margin-left:2px;background:var(--live);animation:caret 1s steps(1) infinite}
+@keyframes caret{50%{opacity:0}}
+.lacts{display:flex;justify-content:flex-end;gap:2px;padding-top:3px;opacity:0;transition:opacity .12s}
+.lrow:hover .lacts{opacity:1}
+
+/* ════════════════ 录制台 ════════════════ */
+.rec-stage{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;height:372px;background:var(--bg-0);border-radius:var(--r-md);margin-top:14px}
+.rec-timer{font-family:var(--font-mono);font-size:44px;font-weight:700;line-height:1;letter-spacing:.03em;color:var(--faint);transition:color .2s}
+.rec-stage.on .rec-timer{color:var(--ink)}
+.meter{display:flex;align-items:center;justify-content:center;gap:3px;width:380px;height:36px}
+.meter i{width:2px;height:var(--h);background:var(--line-2);border-radius:1px;transform-origin:center}
+.rec-stage.on .meter i{background:var(--ink-2);animation:meter .9s ease-in-out infinite alternate;animation-delay:var(--d)}
+@keyframes meter{from{transform:scaleY(.3)}to{transform:scaleY(1)}}
+.rec-btn{width:68px;height:68px;border-radius:50%;border:1px solid var(--line-2);background:none;display:grid;place-items:center;cursor:pointer;transition:border-color .16s}
+.rec-btn i{width:22px;height:22px;border-radius:50%;background:var(--ink);transition:background .16s}
+.rec-btn:hover{border-color:var(--muted)}
+.rec-stage.on .rec-btn{border-color:var(--live)}
+.rec-stage.on .rec-btn i{background:var(--live);animation:pulse 1.6s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--live) 50%,transparent)}100%{box-shadow:0 0 0 16px transparent}}
+.rec-state{display:flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:11px;letter-spacing:.18em;color:var(--muted)}
+.rec-stage.on .rec-state{color:var(--live)}
+.rec-lat{font-size:12px;color:var(--faint)}
+
+/* ════════════════ 模型视图 ════════════════ */
+.cols{display:grid;grid-template-columns:320px minmax(0,1fr);gap:40px}
+.dev{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
+.dev svg{width:16px;height:16px;color:var(--muted)}
+.dev .n{font-size:13px;color:var(--ink-2);line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .n em{display:flex;align-items:center;gap:8px;font-style:normal;font-family:var(--font-mono);font-size:10px;letter-spacing:.14em;color:var(--faint)}
+.dev .v{display:flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:11px;color:var(--muted);white-space:nowrap}
+.hgroup{display:flex;align-items:center;gap:8px;padding:12px 0 4px;font-size:12px;font-weight:500;color:var(--ink-2)}
+.hgroup:first-of-type{padding-top:0}
+.hgroup .k{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);letter-spacing:.04em}
+.hitem{display:grid;grid-template-columns:8px minmax(0,1fr) auto;gap:10px;align-items:center;height:30px;font-size:12px}
+.hitem .l{color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hitem .d{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);white-space:nowrap}
+.hitem .d.warn{color:var(--warn)}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.tile{position:relative;padding:14px 16px 14px 42px;border:1px solid var(--line-2);border-radius:var(--r-md);cursor:pointer;transition:.14s}
+.tile:hover{border-color:var(--muted)}
+.tile .rd{position:absolute;left:16px;top:17px;width:14px;height:14px;border-radius:50%;border:1px solid var(--line-2);transition:.14s}
+.tile.sel{border-color:var(--ink);background:var(--bg-2)}
+.tile.sel .rd{border-color:var(--ink)}
+.tile.sel .rd::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--ink)}
+.tile .t{font-size:14px;font-weight:500;color:var(--ink);display:flex;align-items:center;gap:8px}
+.tile .t .mono{font-size:11px;color:var(--faint);margin-left:auto}
+.tile .d{font-size:12px;color:var(--muted);margin-top:3px}
+.model-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.model-row .field{height:34px;font-size:14px;font-weight:500}
+.note{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.6}
+.opt{display:grid;grid-template-columns:14px minmax(0,1fr) auto;gap:14px;align-items:center;padding:12px 2px;border-bottom:1px solid var(--line)}
+.opt:first-of-type{border-top:1px solid var(--line)}
+.opt .rd{width:14px;height:14px;border-radius:50%;border:1px solid var(--line-2);position:relative}
+.opt.sel .rd{border-color:var(--ink)}
+.opt.sel .rd::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--ink)}
+.opt .t{font-size:13px;color:var(--ink-2)}
+.opt.sel .t{color:var(--ink)}
+.opt .d{font-size:12px;color:var(--muted);margin-top:2px}
+.opt .r{display:flex;align-items:center;gap:10px;font-family:var(--font-mono);font-size:11px;color:var(--muted);white-space:nowrap}
+.opt.dim{opacity:.5}
+.act{display:flex;align-items:center;gap:16px;margin-top:24px}
+.prog{flex:1;display:flex;align-items:center;gap:14px;min-width:0}
+.prog .bar{flex:1;height:2px;background:var(--line-2);border-radius:1px;overflow:hidden}
+.prog .bar i{display:block;height:100%;background:var(--signal)}
+.prog .p{font-family:var(--font-mono);font-size:12px;color:var(--ink)}
+.prog .s{font-family:var(--font-mono);font-size:11px;color:var(--faint);white-space:nowrap}
+
+/* ════════════════ 设置视图 ════════════════ */
+.srow{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:32px;min-height:58px;padding:10px 0;border-bottom:1px solid var(--line)}
+.srow:first-of-type{border-top:1px solid var(--line)}
+.srow .st{font-size:13.5px;color:var(--ink)}
+.srow .sd{font-size:12px;color:var(--muted);margin-top:2px}
+.srow .sc{display:flex;align-items:center;gap:10px;justify-self:end}
+.about{display:flex;align-items:center;gap:12px;margin-top:22px;font-size:12px;color:var(--muted)}
+.about .mono{font-size:11px;color:var(--faint)}
+
+/* ════════════════ 原型工具条（非设计内容） ════════════════ */
+.proto{position:fixed;right:16px;bottom:16px;z-index:99;display:flex;align-items:center;gap:12px;padding:8px 10px;background:var(--bg-2);border:1px dashed var(--line-2);border-radius:var(--r-md);font-size:11px;color:var(--muted);box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.proto.hide{display:none}
+.proto .seg button{height:22px;padding:0 8px;font-size:11px}
+</style>
+</head>
+<body>
+
+<!-- 图标库（内联，stroke 1.5） -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-mark" viewBox="0 0 18 18"><rect x="1" y="6" width="2" height="6" rx="1" fill="currentColor"/><rect x="5.5" y="3" width="2" height="12" rx="1" fill="currentColor"/><rect x="10" y="0" width="2" height="18" rx="1" fill="currentColor"/><rect x="14.5" y="4.5" width="2" height="9" rx="1" fill="currentColor"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1" fill="currentColor"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></symbol>
+    <symbol id="i-redo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+    <symbol id="i-scissors" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 14h6M9 17h4"/></symbol>
+    <symbol id="i-audio" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 15v-2M12 17v-6M15 16v-4"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
+    <symbol id="i-gpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 18v3M18 18v3"/><path d="M6 14h4v-4"/><path d="M18 10h-4v4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
+  </defs>
+</svg>
+
+<!-- 原生标题栏示意 -->
+<div class="titlebar">
+  <svg class="mark"><use href="#i-mark"/></svg>
+  <span>语音识别小工具</span>
+  <div class="win">
+    <span><svg viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></span>
+    <span><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor"/></svg></span>
+    <span><svg viewBox="0 0 10 10"><path d="M1 1l8 8M9 1l-8 8" stroke="currentColor"/></svg></span>
+  </div>
+</div>
+
+<div class="app">
+  <!-- ══════════ 顶栏导航 ══════════ -->
+  <header class="rail">
+    <div class="brand">
+      <svg class="mark"><use href="#i-mark"/></svg>
+      <span class="w">STTMiniTool</span>
+      <span class="s">语音识别小工具</span>
+      <span class="v">v2.5.2</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab on" data-view="file">音频</button>
+      <button class="tab" data-view="record">录制<i class="dot live" id="tab-rec-dot" hidden></i></button>
+      <button class="tab" data-view="model">模型</button>
+      <button class="tab" data-view="settings">设置</button>
+    </nav>
+    <div class="rail-r">
+      <span class="st"><i class="dot ok"></i>Qwen3-ASR-1.7B · Q8</span>
+      <button class="ib" id="btn-theme" title="切换深浅主题"><svg><use href="#i-moon"/></svg></button>
+    </div>
+  </header>
+
+  <main class="stage">
+
+    <!-- ══════════ 音频转字幕 ══════════ -->
+    <section class="view on" data-view="file">
+      <div class="view-head"><h1>音频转字幕</h1><p class="lead">音频或视频 → SRT / ASS / LRC / VTT，本地推理，数据不出本机。</p></div>
+
+      <!-- 空态：取景框拖放区 -->
+      <div id="file-empty">
+        <div class="dz" id="dz">
+          <div class="bars" id="dz-bars"></div>
+          <span class="corner c1"></span><span class="corner c2"></span><span class="corner c3"></span><span class="corner c4"></span>
+          <span class="idx">DROP ZONE · 01</span>
+          <div class="t">拖入音频或视频，或 <b>点击选择文件</b></div>
+          <div class="s">MP3<em>/</em>WAV<em>/</em>FLAC<em>/</em>M4A<em>/</em>MP4<em>/</em>MKV<em>/</em>MOV</div>
+          <span class="foot">视频自动抽取音轨 · 多文件依次入队</span>
+        </div>
+        <div class="spec-row">
+          <div class="spec"><span class="k">语言</span><button class="field">自动</button></div>
+          <div class="spec"><span class="k">说话人</span><button class="field">自动分离</button></div>
+          <div class="spec"><span class="k">时间轴对齐</span><span class="sw on"><i></i>字级</span></div>
+          <span class="sp"></span>
+          <button class="btn btn-primary" disabled><svg><use href="#i-play"/></svg>开始转换</button>
+        </div>
+        <details class="disc">
+          <summary>识别提示<span class="k">可选 · 粘贴歌词、关键字或背景说明可提升准确率</span><span class="k" style="margin-left:auto">读入 TXT…</span><span class="plus"><svg style="width:14px;height:14px"><use href="#i-plus"/></svg></span></summary>
+          <textarea placeholder="例如：本段为产品营销 Podcast，会出现“转化率”“漏斗”等营销术语…"></textarea>
+        </details>
+        <div class="sec"><span class="t">最近转录</span><span class="d">subtitles/</span><span class="sp"></span><button class="btn btn-sm">打开输出文件夹</button></div>
+        <div class="list">
+          <div class="li"><svg><use href="#i-audio"/></svg><span class="n">ep026_端侧模型量化访谈.mp3</span><span class="tag mono">SRT</span><span class="m">58:12</span><span class="m">2 小时前</span></div>
+          <div class="li"><svg><use href="#i-audio"/></svg><span class="n">team_standup_1222.m4a</span><span class="tag mono">SRT</span><span class="m">24:40</span><span class="m">昨天</span></div>
+          <div class="li"><svg><use href="#i-file"/></svg><span class="n">keynote_demo_1080p.mp4</span><span class="tag mono">ASS</span><span class="m">1:02:15</span><span class="m">12 月 19 日</span></div>
+        </div>
+      </div>
+
+      <!-- 结果态：文件条 + 参数 + 队列 + 波形台 + 账本 -->
+      <div id="file-result" hidden>
+        <div class="filebar">
+          <svg><use href="#i-audio"/></svg>
+          <span class="n">ep027_本地语音识别实战.mp3</span>
+          <span class="m">MP3 · 05:30 · 4.0 MB</span>
+          <span class="tag ok">已完成</span>
+          <span class="sp"></span>
+          <button class="btn btn-sm"><svg><use href="#i-folder"/></svg>打开输出文件夹</button>
+          <button class="btn btn-sm btn-ghost"><svg><use href="#i-save"/></svg>保存字幕</button>
+          <button class="ib" title="移除并重新选择"><svg><use href="#i-x"/></svg></button>
+        </div>
+        <div class="spec-row">
+          <div class="spec"><span class="k">语言</span><button class="field">中文</button></div>
+          <div class="spec"><span class="k">说话人</span><button class="field">2 人</button></div>
+          <div class="spec"><span class="k">时间轴对齐</span><span class="sw on"><i></i>字级</span></div>
+          <span class="sp"></span>
+          <button class="btn btn-primary"><svg><use href="#i-play"/></svg>重新转换</button>
+        </div>
+
+        <div class="qhead"><span class="t" style="font:600 11px/1 var(--font-ui);letter-spacing:.16em">队列</span><span class="qs">运行中 1 · 排队 1 · 已完成 1 · 失败 1</span><span class="sp"></span><button class="btn btn-sm">清空已结束</button></div>
+        <div class="qrow running"><span class="qi">01</span><span class="qn">ep028_模型热切换实测.mp3</span><span class="qs"><i></i>识别中</span><span class="qnote">切片 2/3 · CrispASR 常驻</span><span class="qp">42%</span><span class="qa"><button class="btn btn-sm btn-live">取消</button></span><span class="qbar" style="width:42%"></span></div>
+        <div class="qrow queued"><span class="qi">02</span><span class="qn">demo_call_客户回访.wav</span><span class="qs"><i></i>排队中</span><span class="qnote"></span><span class="qp"></span><span class="qa"><button class="ib" title="移除"><svg><use href="#i-x"/></svg></button></span></div>
+        <div class="qrow done"><span class="qi">03</span><span class="qn">ep027_本地语音识别实战.mp3</span><span class="qs"><i></i>已完成</span><span class="qnote">05:30 · 56 段</span><span class="qp"></span><span class="qa"><button class="btn btn-sm">查看</button><button class="ib" title="移除"><svg><use href="#i-x"/></svg></button></span></div>
+        <div class="qrow failed"><span class="qi">04</span><span class="qn">broken_track.mp4</span><span class="qs"><i></i>失败</span><span class="qnote">抽取音轨失败 · ffmpeg 退出码 1</span><span class="qp"></span><span class="qa"><button class="btn btn-sm">重试</button><button class="ib" title="移除"><svg><use href="#i-x"/></svg></button></span></div>
+
+        <!-- 波形台：吸顶 -->
+        <div class="console">
+          <div class="c-top">
+            <button class="tp pri" title="循环播放选中片段"><svg><use href="#i-play"/></svg></button>
+            <button class="tp" title="停止"><svg><use href="#i-stop"/></svg></button>
+            <button class="tp sq" title="卡拉OK逐字模式"><svg><use href="#i-wave"/></svg></button>
+            <span class="tc">03:10,240<span> / 05:30,000</span></span>
+            <div class="c-tools">
+              <button class="ib" title="撤销 Ctrl+Z"><svg><use href="#i-undo"/></svg></button>
+              <button class="ib" title="重做 Ctrl+Y" disabled><svg><use href="#i-redo"/></svg></button>
+              <span class="vdiv"></span>
+              <div class="srch"><svg><use href="#i-search"/></svg><input value="识别提示"><span class="cnt">1/3</span><button class="ib" title="上一个"><svg><use href="#i-up"/></svg></button><button class="ib" title="下一个"><svg><use href="#i-down"/></svg></button></div>
+              <button class="btn btn-sm">替换</button>
+              <span class="vdiv"></span>
+              <button class="btn btn-sm">合并段落</button>
+            </div>
+          </div>
+          <div class="wave-wrap">
+            <div class="wave" id="wave"></div>
+            <div class="ruler" id="ruler"></div>
+            <div class="segstrip" id="segstrip"></div>
+          </div>
+        </div>
+
+        <div class="sec"><span class="t">字幕</span><span class="d">56 段 · 点行选中区间，播放键循环</span><span class="sp"></span>
+          <div class="chips"><span class="chip s1"><i></i>主持人</span><span class="chip s2"><i></i>嘉宾</span><span class="chip add"><svg style="width:12px;height:12px"><use href="#i-plus"/></svg>新说话者</span></div>
+        </div>
+        <ol class="ledger">
+          <li class="lrow s1 sel play"><span class="ltc"><b>03:07,400</b><span>03:11,920</span></span><div class="lb"><span class="lspk"><i></i>主持人</span><div class="ltxt">所以这一版我们把对齐精度提到了字级，像“转化率”“漏斗”这种术语的识别率明显上来了。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s2"><span class="ltc"><b>03:12,100</b><span>03:16,480</span></span><div class="lb"><span class="lspk"><i></i>嘉宾</span><div class="ltxt">对，关键其实是<mark class="cur">“识别提示”</mark>那一栏，你把行业黑话先喂进去，模型就不会瞎猜同音词。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s1"><span class="ltc"><b>03:16,700</b><span>03:21,950</span></span><div class="lb"><span class="lspk"><i></i>主持人</span><div class="ltxt">说话人分离呢？两个人声音很像的时候会不会串？</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s2"><span class="ltc"><b>03:22,100</b><span>03:28,640</span></span><div class="lb"><span class="lspk"><i></i>嘉宾</span><div class="ltxt">会，但可以事后逐行点标签改，改名也会同步到导出的 SRT 里。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s1"><span class="ltc"><b>03:28,800</b><span>03:33,400</span></span><div class="lb"><span class="lspk"><i></i>主持人</span><div class="ltxt">这个比从头再跑一遍省事多了。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s2"><span class="ltc"><b>03:33,600</b><span>03:39,200</span></span><div class="lb"><span class="lspk"><i></i>嘉宾</span><div class="ltxt">而且超过两小时的音频会自动切片，不用担心内存爆掉。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s1"><span class="ltc"><b>03:39,400</b><span>03:44,100</span></span><div class="lb"><span class="lspk"><i></i>主持人</span><div class="ltxt">卡拉OK那种逐字高亮是怎么做的？</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s2"><span class="ltc"><b>03:44,300</b><span>03:50,880</span></span><div class="lb"><span class="lspk"><i></i>嘉宾</span><div class="ltxt">那是用对齐器把每个字的时间戳算出来，导出 ASS 的时候写成 \k 标签。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s1"><span class="ltc"><b>03:51,000</b><span>03:55,300</span></span><div class="lb"><span class="lspk"><i></i>主持人</span><div class="ltxt">那导出 LRC 做歌词呢？</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+          <li class="lrow s2"><span class="ltc"><b>03:55,500</b><span>04:01,200</span></span><div class="lb"><span class="lspk"><i></i>嘉宾</span><div class="ltxt">同一套时间戳，只是换个容器。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button><button class="ib" title="拆分此行"><svg><use href="#i-scissors"/></svg></button></div></li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- ══════════ 录制转换 ══════════ -->
+    <section class="view" data-view="record">
+      <div class="view-head"><h1>录制转换</h1><p class="lead">检测到说话停顿时识别，句中停顿不中断；再按一次结束并完成最后一段。</p></div>
+      <div class="spec-row">
+        <div class="spec"><span class="k">麦克风</span><button class="field">默认麦克风 · Realtek (R) Audio</button></div>
+        <div class="spec"><span class="k">语言</span><button class="field">自动</button></div>
+        <div class="spec"><span class="k">延迟</span><span class="v">≈ 0.3–0.8 s / 段</span></div>
+        <span class="sp"></span>
+        <span class="recflag" id="recflag"><i class="dot" id="recflag-dot"></i><span id="recflag-t">待机</span></span>
+      </div>
+      <div class="rec-stage" id="rec-stage">
+        <div class="rec-timer" id="rec-timer">00:00:00</div>
+        <div class="meter" id="meter"></div>
+        <button class="rec-btn" title="开始 / 停止录音"><i></i></button>
+        <div class="rec-state" id="rec-state"><i class="dot" id="rec-state-dot"></i><span id="rec-state-t">待机 · 按下开始录音</span></div>
+        <div class="rec-lat">当前模型 CrispASR · Qwen3-ASR-1.7B Q8 · 常驻识别，模型只加载一次</div>
+      </div>
+      <div class="sec"><span class="t">实时字幕</span><span class="d" id="rec-count">说完停顿后逐段出现在这里</span><span class="sp"></span><span class="sw on"><i></i>实时保存</span><button class="btn btn-sm">清除</button><button class="btn btn-sm btn-ghost" id="rec-save" disabled><svg><use href="#i-save"/></svg>保存字幕</button></div>
+      <ol class="ledger" id="rec-ledger">
+        <li class="lrow s1 rec-on-row"><span class="ltc"><b>00:00:02,300</b><span>00:00:06,900</span></span><div class="lb"><div class="ltxt">好，我们现在开始录，先试一下麦克风的电平。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button></div></li>
+        <li class="lrow s1 rec-on-row"><span class="ltc"><b>00:00:08,100</b><span>00:00:14,900</span></span><div class="lb"><div class="ltxt">电平没问题。今天的主题是本地语音识别模型的选型，我们会聊到 Qwen3-ASR、Cohere Transcribe 和 FireRedASR2 三条路线。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button></div></li>
+        <li class="lrow s1 rec-on-row"><span class="ltc"><b>00:00:15,200</b><span>00:00:21,400</span></span><div class="lb"><div class="ltxt">先从显存占用说起。1.7B 的模型走 Q8 量化大概要 1.9 GB，入门级显卡就够。</div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button></div></li>
+        <li class="lrow s1 rec-on-row rec-live"><span class="ltc"><b>00:00:13,610</b><span>进行中</span></span><div class="lb"><div class="ltxt">那 Cohere 的 Nano 版本呢<span class="caret"></span></div></div><div class="lacts"><button class="ib" title="编辑此行"><svg><use href="#i-pencil"/></svg></button></div></li>
+        <li class="lrow rec-off-row" style="grid-template-columns:84px minmax(0,1fr) 64px"><span class="ltc"><b>—</b><span>—</span></span><div class="lb"><div class="ltxt" style="color:var(--faint)">开始录音后，识别结果会逐段出现在这里。</div></div><div class="lacts"></div></li>
+      </ol>
+    </section>
+
+    <!-- ══════════ 模型与设备 ══════════ -->
+    <section class="view" data-view="model">
+      <div class="view-head"><h1>模型与设备</h1><p class="lead">选哪颗模型，就自动用对应的推理后端；切换免重启。</p></div>
+      <div class="cols">
+        <aside>
+          <div class="sec" style="margin-top:0"><span class="n">01</span><span class="t">设备</span></div>
+          <div class="dev"><svg><use href="#i-cpu"/></svg><div class="n"><em>CPU</em>AMD Ryzen 7 9700X</div><div class="v">8 核 / 32 GB</div></div>
+          <div class="dev"><svg><use href="#i-gpu"/></svg><div class="n"><em>GPU<span class="tag ok">使用中</span></em>NVIDIA GeForce RTX 4070</div><div class="v">12 GB</div></div>
+
+          <div class="sec"><span class="n">02</span><span class="t">系统自检</span><span class="tag mono" style="font-weight:400">核心就绪 · 5 项按需下载</span></div>
+          <div class="hgroup">OpenVINO<span class="k">CPU</span></div>
+          <div class="hitem"><i class="dot warn"></i><span class="l">ASR 模型 (0.6B)</span><span class="d">启用时下载</span></div>
+          <div class="hitem"><i class="dot ok"></i><span class="l">语音分段 VAD</span><span class="d">已就绪</span></div>
+          <div class="hitem"><i class="dot warn"></i><span class="l">时间轴对齐 FA</span><span class="d">启用时下载</span></div>
+          <div class="hgroup">CrispASR<span class="tag ok">使用中</span><span class="k">CUDA 13</span></div>
+          <div class="hitem"><i class="dot ok"></i><span class="l">CrispASR 核心 0.8.58</span><span class="d">已就绪</span></div>
+          <div class="hitem"><i class="dot ok"></i><span class="l">Qwen3-ASR-1.7B Q8</span><span class="d">已加载</span></div>
+          <div class="hitem"><i class="dot sig"></i><span class="l">Qwen3-ASR-1.7B 日语动漫 Q4</span><span class="d">下载中 42%</span></div>
+          <div class="hitem"><i class="dot warn"></i><span class="l">Cohere Transcribe 2 Nano Q4</span><span class="d">未下载</span></div>
+          <div class="hitem"><i class="dot ok"></i><span class="l">ForcedAligner Q5</span><span class="d">已就绪</span></div>
+          <div class="hgroup">共享组件</div>
+          <div class="hitem"><i class="dot ok"></i><span class="l">FFmpeg</span><span class="d">已就绪</span></div>
+          <div class="hitem"><i class="dot warn"></i><span class="l">说话者分离模型</span><span class="d">启用分离时下载</span></div>
+          <button class="btn btn-sm" style="margin-top:12px">重新检查</button>
+        </aside>
+
+        <div>
+          <div class="sec" style="margin-top:0"><span class="n">03</span><span class="t">推理引擎</span></div>
+          <div class="tiles">
+            <div class="tile"><span class="rd"></span><div class="t">OpenVINO<span class="mono">2 模型</span></div><div class="d">纯 CPU · INT8 量化，无冷启动</div></div>
+            <div class="tile sel"><span class="rd"></span><div class="t">CrispASR<span class="mono">14 模型</span></div><div class="d">GPU · CUDA / Vulkan，主力核心</div></div>
+          </div>
+
+          <div class="sec"><span class="n">04</span><span class="t">模型</span></div>
+          <div class="model-row"><button class="field boxed plain">Qwen3-ASR-1.7B 日语动漫 · Q4</button><span class="tag sig">下载中</span><span class="tag mono">1.7B · GGUF Q4 · 约 1.1 GB</span></div>
+          <div class="note">日语／动漫特化，日文歌词与台词识别明显较佳。当前已加载 Qwen3-ASR-1.7B Q8，切换完成后自动替换，转录中断不超过一次。</div>
+
+          <div class="sec"><span class="n">05</span><span class="t">推理加速版本</span></div>
+          <div class="opt sel"><span class="rd"></span><div><div class="t">CUDA 13</div><div class="d">NVIDIA 驱动 ≥ 580 推荐，自带 runtime，免装 Toolkit</div></div><div class="r"><span class="tag sig">建议</span><span class="tag mono">已安装</span><span>约 543 MB</span></div></div>
+          <div class="opt"><span class="rd"></span><div><div class="t">Vulkan</div><div class="d">AMD / Intel 显卡首选（Windows 无 ROCm / SYCL）</div></div><div class="r"><span>约 612 MB</span></div></div>
+          <div class="opt dim"><span class="rd"></span><div><div class="t">CPU</div><div class="d">检测到独立显卡，不建议回退</div></div><div class="r"><span>约 201 MB</span></div></div>
+
+          <div class="act">
+            <button class="btn btn-primary" disabled>下载／加载中…</button>
+            <div class="prog"><div class="bar"><i style="width:42%"></i></div><span class="p">42%</span><span class="s">1.2 GB / 2.9 GB · hf-mirror.com · 18.4 MB/s</span></div>
+          </div>
+
+          <div class="sec"><span class="n">06</span><span class="t">诊断</span></div>
+          <div class="banner"><div>GPU 检测由 <code>crispasr.exe --diagnostics</code> 执行；若未列出独立显卡，请更新显卡 / CUDA / Vulkan 驱动后重新检查。</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════ 设置 ══════════ -->
+    <section class="view" data-view="settings">
+      <div class="view-head"><h1>设置</h1></div>
+      <div class="sec" style="margin-top:0"><span class="n">01</span><span class="t">通用</span></div>
+      <div class="srow"><div><div class="st">界面缩放</div><div class="sd">调整文字与控件大小</div></div><div class="sc"><button class="field boxed">100%</button></div></div>
+      <div class="srow"><div><div class="st">输出格式</div><div class="sd">全局默认，影响单文件输出</div></div><div class="sc"><div class="seg"><button class="on">SRT 字幕</button><button>纯文本</button></div></div></div>
+      <div class="srow"><div><div class="st">外观主题</div></div><div class="sc"><div class="seg" id="seg-theme"><button class="on" data-v="dark">深色</button><button data-v="light">浅色</button><button>跟随系统</button></div></div></div>
+      <div class="srow"><div><div class="st">界面语言</div></div><div class="sc"><button class="field boxed">简体中文</button></div></div>
+
+      <div class="sec"><span class="n">02</span><span class="t">模型与下载</span></div>
+      <div class="srow"><div><div class="st">模型下载位置</div><div class="sd">留空＝程序目录下的 ov_models（重启后生效）</div></div><div class="sc"><button class="field boxed plain mono">D:\models\stt</button><button class="btn btn-ghost">浏览…</button></div></div>
+      <div class="srow"><div><div class="st">HuggingFace 镜像站</div><div class="sd">下载模型较慢时可改用镜像</div></div><div class="sc"><button class="field boxed plain mono">hf-mirror.com</button></div></div>
+      <div class="srow"><div><div class="st">时间轴对齐精度</div><div class="sd">卡拉OK逐字对齐模型的量化档，切换后需重新「下载并加载模型」</div></div><div class="sc"><button class="field boxed">标准 Q5 · 约 643 MB</button></div></div>
+      <div class="srow"><div><div class="st">FFmpeg 路径</div><div class="sd">处理视频音轨所需，留空＝自动检测 / 需要时下载</div></div><div class="sc"><button class="field boxed plain" style="min-width:200px;color:var(--faint)">（留空＝自动检测）</button><span class="tag ok">已检测</span><button class="btn btn-ghost">浏览…</button></div></div>
+      <div class="srow"><div><div class="st">允许证书不受信任时继续下载</div><div class="sd">仅在公司代理、杀毒软件替换证书导致下载失败时开启；带哈希校验的文件仍会核对</div></div><div class="sc"><span class="sw"><i></i></span></div></div>
+
+      <div class="about">语音识别小工具<span class="mono">v2.5.2</span><span class="vdiv"></span>本地推理 · 数据不离开你的电脑<span class="sp"></span><button class="btn btn-sm btn-ghost">检查更新</button></div>
+    </section>
+  </main>
+</div>
+
+<!-- 原型工具条：仅用于演示切换 -->
+<div class="proto" id="proto">
+  <span>主题</span><div class="seg" data-k="theme"><button data-v="dark" class="on">深色</button><button data-v="light">浅色</button></div>
+  <span>音频页</span><div class="seg" data-k="file"><button data-v="empty" class="on">空白</button><button data-v="result">结果</button></div>
+  <span>录制页</span><div class="seg" data-k="rec"><button data-v="off" class="on">待机</button><button data-v="on">录制中</button></div>
+</div>
+
+<script>
+(function(){
+  const $  = (s, r=document) => r.querySelector(s);
+  const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+  const rng = s => () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+
+  // ── URL hash → 演示状态（截图/分享用：#view=file&theme=dark&file=result&rec=on&proto=0）
+  const q = {};
+  location.hash.slice(1).split('&').filter(Boolean).forEach(p => { const [k, v] = p.split('='); q[k] = decodeURIComponent(v || ''); });
+  const st = { view: q.view || 'file', theme: q.theme || 'dark', file: q.file || 'empty', rec: q.rec || 'off', proto: q.proto !== '0' };
+
+  function apply(){
+    document.documentElement.dataset.theme = st.theme;
+    $$('.view').forEach(v => v.classList.toggle('on', v.dataset.view === st.view));
+    $$('.tab').forEach(t => t.classList.toggle('on', t.dataset.view === st.view));
+    $('#tab-rec-dot').hidden = !(st.rec === 'on' && st.view !== 'record');
+    $('#file-empty').hidden  = st.file !== 'empty';
+    $('#file-result').hidden = st.file !== 'result';
+    const on = st.rec === 'on';
+    $('#rec-stage').classList.toggle('on', on);
+    $('#rec-timer').textContent = on ? '00:14:03' : '00:00:00';
+    $('#rec-state-t').textContent = on ? '正在聆听 · 停顿后自动识别' : '待机 · 按下开始录音';
+    $('#rec-state-dot').className = 'dot ' + (on ? 'live' : 'ring');
+    $('#recflag').classList.toggle('on', on);
+    $('#recflag-dot').className = 'dot ' + (on ? 'live' : '');
+    $('#recflag-t').textContent = on ? 'REC · 00:14:03' : '待机';
+    $('#rec-count').textContent = on ? '共 4 段 · 实时保存中' : '说完停顿后逐段出现在这里';
+    $('#rec-save').disabled = !on;
+    $$('.rec-on-row').forEach(r => r.hidden = !on);
+    $('.rec-off-row').hidden = on;
+    $('#proto').classList.toggle('hide', !st.proto);
+    $$('#proto .seg').forEach(s => $$('button', s).forEach(b => b.classList.toggle('on', st[s.dataset.k] === b.dataset.v)));
+    $$('#seg-theme button[data-v]').forEach(b => b.classList.toggle('on', b.dataset.v === st.theme));
+    $('.stage').scrollTop = 0;
+  }
+
+  $$('.tab').forEach(t => t.addEventListener('click', () => { st.view = t.dataset.view; apply(); }));
+  $$('#proto .seg').forEach(s => s.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; st[s.dataset.k] = b.dataset.v; apply(); }));
+  $$('#seg-theme button[data-v]').forEach(b => b.addEventListener('click', () => { st.theme = b.dataset.v; apply(); }));
+  $('#btn-theme').addEventListener('click', () => { st.theme = st.theme === 'dark' ? 'light' : 'dark'; apply(); });
+  $('#dz').addEventListener('click', () => { st.file = 'result'; apply(); });
+
+  // ── 拖放区背景：一条被遮罩淡出的静态波形
+  (function(){ const r = rng(7), host = $('#dz-bars'); let h = '';
+    for (let i = 0; i < 220; i++){ const t = i / 220;
+      const env = .2 + .8 * Math.abs(Math.sin(t * Math.PI * 3.1 + .4)) * (.55 + .45 * Math.sin(t * Math.PI));
+      h += `<i style="height:${Math.max(2, Math.round(3 + env * 26 * (.55 + .45 * r())))}px"></i>`; }
+    host.innerHTML = h; })();
+
+  // ── 波形台：时长 05:30.0（330 s），播放头 03:10.24，选中 03:07.40 → 03:11.92
+  const DUR = 330, PH = 190.24, SEL0 = 187.4, SEL1 = 191.92;
+  (function(){ const r = rng(42), host = $('#wave'); let h = '';
+    for (let i = 0; i < 200; i++){ const t = i / 200;
+      const env = .16 + .84 * Math.pow(Math.abs(Math.sin(t * Math.PI * 5.3 + 1.2)), .7) * (.72 + .28 * Math.sin(t * Math.PI));
+      h += `<i class="b${t < PH / DUR ? ' played' : ''}" style="height:${Math.max(4, Math.round(5 + env * 64 * (.6 + .4 * r())))}px"></i>`; }
+    h += `<span class="wave-sel" style="left:${(SEL0 / DUR * 100).toFixed(3)}%;width:${((SEL1 - SEL0) / DUR * 100).toFixed(3)}%"></span>`;
+    h += `<span class="playhead" style="left:${(PH / DUR * 100).toFixed(3)}%" data-t="03:10,240"></span>`;
+    host.innerHTML = h; })();
+
+  // ── 时间标尺：每 10 s 一刻，每 30 s 标数
+  (function(){ const host = $('#ruler'); let h = '';
+    for (let s = 0; s < DUR - 20; s += 10){ const p = (s / DUR * 100).toFixed(3);
+      if (s % 30 === 0){ const m = Math.floor(s / 60), ss = s % 60; h += `<i style="left:${p}%"></i><b style="left:${p}%">${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}</b>`; }
+      else h += `<i class="mi" style="left:${p}%"></i>`; }
+    h += `<span class="end">05:30,000</span>`; host.innerHTML = h; })();
+
+  // ── 分段条：按时间定位的字幕区块（窄于 48px 的块只留色块，不出文字）
+  (function(){ const r = rng(99), host = $('#segstrip');
+    const tx = ['所以这一版我们把对齐精度', '对，关键其实是识别提示', '说话人分离呢', '会，但可以事后逐行改', '这个比从头再跑省事', '而且超过两小时会切片', '卡拉OK逐字高亮', '对齐器把每个字算出来', '那导出 LRC 做歌词呢', '同一套时间戳', '欢迎回到本期节目', '先说结论，走 CUDA', '那 CPU 用户呢', '核显用 OpenVINO', '这里有个容易被忽略的点'];
+    let t = 0, i = 0, h = '';
+    while (t < DUR - 2){
+      const d = 3.2 + r() * 4.8;
+      let sel = '';
+      if (t <= SEL0 && t + d > SEL0){ t = SEL0; sel = ' sel'; }
+      const w = sel ? (SEL1 - SEL0) : Math.min(d, DUR - t);
+      const px = w / DUR * 930, text = px >= 48 ? tx[i % tx.length] : '';
+      h += `<span class="segb${sel}" style="left:${(t / DUR * 100).toFixed(3)}%;width:${(w / DUR * 100).toFixed(3)}%">${text}</span>`;
+      t += w; i++;
+    }
+    host.innerHTML = h; })();
+
+  // ── 录制电平表
+  (function(){ const r = rng(5), host = $('#meter'); let h = '';
+    for (let i = 0; i < 64; i++){ const env = .35 + .65 * Math.sin(i / 63 * Math.PI);
+      h += `<i style="--h:${Math.round(4 + env * 28 * (.5 + .5 * r()))}px;--d:${(-r()).toFixed(2)}s"></i>`; }
+    host.innerHTML = h; })();
+
+  apply();
+})();
+</script>
+</body>
+</html>

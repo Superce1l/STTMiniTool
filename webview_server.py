@@ -20,6 +20,8 @@ PyInstaller 打包。
   POST /api/transcribe        → multipart 上传并同步转录（录音分段）
   POST /api/enqueue           → multipart 上传并入队（文件转录，立即返回 job_id）
   GET  /api/events            → SSE：data: {"event","payload"} 进度/状态推送
+  GET  /api/window            → 自绘标题栏：{native, maximized}（页面据此显示窗口按钮）
+  POST /api/window            → 自绘标题栏：{action: drag-start|move|minimize|toggle-max|close}
 """
 from __future__ import annotations
 
@@ -533,6 +535,8 @@ class WebViewServer:
                     return self._json(server.backend.health_check())
                 if path == "/api/history":
                     return self._json(server.backend.list_history())
+                if path == "/api/window":         # 自绘标题栏：是不是原生窗口 / 是否最大化
+                    return self._json(server.backend.window_info())
                 if path == "/api/queue":          # 批量转录队列快照
                     return self._json(server.backend.queue_status())
                 if path == "/api/queue-result":   # 队列任务结果（内存/归档）
@@ -617,6 +621,10 @@ class WebViewServer:
                         return self._json({"ok": True})
                     if path == "/api/shutdown":       # 用户确认关闭 → 立即结束进程
                         return self._shutdown()
+                    if path == "/api/window":         # 自绘标题栏：拖动 / 最小化 / 最大化 / 关闭
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            return self._err(403, "local only", close=True)   # body 未读
+                        return self._json(server.backend.window_action(self._read_json_body()))
                     if path == "/api/open-output":
                         return self._json({"ok": server.backend.open_output_dir()})
                     if path == "/api/check-update":
