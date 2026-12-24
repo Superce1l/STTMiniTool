@@ -1,7 +1,8 @@
 name: CI
 
 # 门禁三件套：ruff（真实错误级）→ mypy（纯逻辑层）→ unittest（全套单测）。
-# 项目面向 Windows 打包，但测试/静态检查双平台跑，防平台耦合回归。
+# 项目面向 Windows 打包，单测只在 Windows 上跑（与发行目标、使用者的机器一致）；
+# ruff／mypy 仍在 Ubuntu 上跑——mypy 按 Linux 平台语义分析，顺带防平台耦合回归。
 
 on:
   push:
@@ -21,12 +22,8 @@ concurrency:
 
 jobs:
   test:
-    name: unittest (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: unittest (windows)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
