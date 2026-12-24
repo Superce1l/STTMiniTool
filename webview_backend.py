@@ -42,6 +42,52 @@ def _truthy(v) -> bool:
     return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
 
 
+class ModelDownloadError(RuntimeError):
+    """模型／核心文件的**下载阶段**失败（网络、证书、完整性校验、磁盘、锁）。
+
+    与「引擎本身起不来」分开：下载失败说明取文件这条路不通，换引擎也不会
+    好，更不该改下使用者没选的另一套模型——_load_worker 据此只报错、不换
+    路线（issue #13）。cert_untrusted=True 表示是证书验证被拒，界面可给出
+    「仅此一次」入口。
+    """
+
+    def __init__(self, msg: str, cert_untrusted: bool = False):
+        super().__init__(msg)
+        self.cert_untrusted = bool(cert_untrusted)
+
+
+def _download_error_text(label: str, e: BaseException) -> str:
+    """下载异常 → 给人看的一句话：是哪个文件、什么原因。
+
+    downloader 自己的策略错误（证书不受信任、哈希不符、下载中断）本来就是
+    完整的句子，原样保留；urllib 的原生异常只有「<urlopen error …>」「HTTP
+    Error 404」这类机器味，改成「原因」短句。
+    """
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError):
+        reason = f"服务器返回 HTTP {e.code}" + (f"（{e.reason}）" if e.reason else "")
+    elif isinstance(e, urllib.error.URLError):
+        reason = f"无法连接：{getattr(e, 'reason', None) or e}"
+    elif isinstance(e, TimeoutError):          # socket.timeout 在 3.10+ 即它的别名
+        reason = "连接超时"
+    else:
+        reason = str(e).strip() or type(e).__name__
+        if "。" not in reason and len(reason) > 160:   # 一长串没有句读的原文
+            reason = reason[:160] + "…"
+    return f"下载{label}失败：{reason}"
+
+
+def _is_cert_untrusted(e: BaseException) -> bool:
+    """这次失败是不是「证书不受信任、且没有哈希保护」被拒（TlsUntrustedError）。"""
+    if isinstance(e, ModelDownloadError):
+        return e.cert_untrusted
+    try:
+        import downloader as _dl
+        return isinstance(e, _dl.TlsUntrustedError)
+    except Exception:
+        return False
+
+
 # platform.processor() 的原样（「Intel64 Family 6 Model 165 Stepping 5, GenuineIntel」）：
 # 拿到这种串等于没拿到名称
 _CPU_RAW_ID_RE = re.compile(r"Family \d+ Model \d+")
@@ -129,6 +175,9 @@ class WebBackend(TranscribeService):
         self.engine = core.ASREngine()
         self._loaded = False
         self._load_err = None
+        self._load_err_meta = None       # 失败原因的结构化标记（errorKind / certUntrusted）
+        self._load_notices = []          # 本次加载里的非致命退路说明（如对齐器没下到）
+        self._tls_once = False           # 这次加载是否带「仅此一次」放行（见 start_load）
         self._loading = False
         self._cancel = False
         self._transcribing = False       # 单文件识别进行中（关闭确认用）
@@ -219,7 +268,7 @@ class WebBackend(TranscribeService):
                 pass
 
     # ── 模型加载（背景线程调用；支持热切换，可重复调用）──────────────
-    def start_load(self):
+    def start_load(self, allow_unverified_once: bool = False):
         # 热切换：不再限制「整个进程只加载一次」。转录进行中或正在加载时
         # 忽略新的加载请求（前端同时会禁用按钮）。check-and-set 在锁内完成，
         # 防止并发请求双通过 guard、起两个加载线程。
@@ -227,6 +276,9 @@ class WebBackend(TranscribeService):
             if self._loading or self._transcribing:
                 return
             self._loading = True
+            # 「仅此一次」只能在过了 guard 之后才记：忙碌时被忽略的请求不得把
+            # 放行留给之后某次不相干的加载。
+            self._tls_once = bool(allow_unverified_once)
         threading.Thread(target=self._load_worker, name="model-loader", daemon=True).start()
 
     @staticmethod
@@ -251,11 +303,22 @@ class WebBackend(TranscribeService):
         gc.collect()
 
     def _load_worker(self):
-        # 依 settings.backend 全新加载对应引擎。支持热切换：
-        # 持 self._lock 与转录互斥（转录也持此锁）。失败回退优先级：
-        # ① 之前加载过的旧引擎（保留引用、ready 不动，加载成功后才释放）
-        # → ② OpenVINO（若失败的不是它）。加载成功后清空 _load_err。
-        from applog import log_model, log_error
+        """依 settings.backend 全新加载对应引擎（支持热切换；CLI 直接同步调用）。
+
+        持 self._lock 与转录互斥（转录也持此锁）。失败善后——不再静默换路线
+        （issue #13）：
+          ① 之前加载过的旧引擎还能用 → 退回它（选择仍被记住，状态点显示
+             「待切换」）；
+          ② 没有旧引擎、且是**下载阶段**失败（ModelDownloadError）→ 只报错，
+             不换引擎。取文件这条路不通，换引擎也不会好，更不该改下使用者
+             没选的另一套模型；
+          ③ 没有旧引擎、引擎本身起不来 → 退回 CPU(OpenVINO)，但只在 OpenVINO
+             模型已在本地时——不为兜底而下载另一套模型；否则同样只报错。
+        每种退路都带着失败原因一起发出（status 事件的 error 字段），由界面显式
+        显示。终局 status 事件带 loadDone=True，且在 _loading 清掉之后才发：
+        前端据此收尾，随后读到的状态与按钮才对得上。
+        """
+        from applog import log_model
         backend = self._persisted_backend()           # openvino / crispasr
         eng_label, model_label = self._current_selection()
         # 快照本次加载的选择：加载（含下载）期间 set_model 仍可写入 settings
@@ -268,6 +331,7 @@ class WebBackend(TranscribeService):
         if backend == "crispasr":
             log_model(f"CrispASR 目录：{self._crispasr_dir()}")
         old_engine = getattr(self, "engine", None) if self._loaded else None
+        self._load_notices = []
         # 换模型前先停旧引擎的常驻识别服务：加载新模型要独占显存（4GB 卡上
         # 两份模型会直接加载失败）。_release_engine 里还会再调一次（幂等）。
         if old_engine is not None:
@@ -277,10 +341,18 @@ class WebBackend(TranscribeService):
                     _prev_release()
                 except Exception:
                     traceback.print_exc()
+        final = None
         try:
             with self._lock:
+                once = self._take_tls_once(backend)
+                if backend == "crispasr":
+                    # 「仅此一次」刚改变了网络策略 → 立即重查版本；普通加载按节流重查
+                    self._refresh_crispasr_version(force=once)
+                self.engine = None                    # 先摘下旧引擎（引用仍留在 old_engine）
+                # 新的一趟开始：上一次的失败原因不再当作现状（加载途中读到
+                # 的 error 应为空；真失败了下面会重新记）
+                self._set_load_err(None)
                 try:
-                    self.engine = None                    # 先摘下旧引擎（引用仍留在 old_engine）
                     if backend == "crispasr":
                         self._load_crispasr()
                     else:
@@ -290,39 +362,161 @@ class WebBackend(TranscribeService):
                     self._active_backend = backend
                     self._remember_active(backend, load_identity,
                                           (eng_label, model_label))
-                    self._load_err = None                 # 成功加载后清掉上次失败的错误残留
-                    self._release_engine(old_engine)      # 新引擎就绪，此时才释放旧的
+                    self._release_engine(old_engine)  # 新引擎就绪，此时才释放旧的
                     old_engine = None
                     log_model(f"加载完成：{eng_label} · {model_label}")
-                    self._emit("status", {"modelReady": True})
+                    final = {"modelReady": True, **self._notice_fields()}
                 except Exception as e:
-                    traceback.print_exc()
-                    log_error(f"模型加载失败（{eng_label} · {model_label}）", exc=e)
-                    head = str(e).splitlines()[0][:110] if str(e) else type(e).__name__
-                    # 加载失败回退优先级：① 之前加载过的旧引擎（还能用）→ ② OpenVINO（若失败的不是它）
-                    if old_engine is not None:
-                        self.engine = old_engine          # ready 未动，立即可继续转录
-                        old_engine = None
-                        self._loaded = True
-                        self._load_err = f"{eng_label} · {model_label} 加载失败，已回退原引擎：{head}"
-                        log_model(f"回退原引擎：{self._active_backend}")
-                        self._emit("status", {"modelReady": True, "error": self._load_err})
-                    elif backend != "openvino":
-                        self._emit("progress", {"pct": 0, "status": f"{backend} 加载失败，改用 CPU 核心…"})
-                        try:
-                            self._load_openvino()
-                            self._loaded = True
-                            self._active_backend = "openvino"
-                            self._remember_active("openvino")
-                            self._load_err = f"{backend} 核心加载失败，已退回 CPU(OpenVINO)：{head}"
-                            self._emit("status", {"modelReady": True, "error": self._load_err})
-                        except Exception:
-                            traceback.print_exc()
-                    if self.engine is None:
-                        self._load_err = str(e)
-                        self._emit("status", {"modelReady": False, "error": str(e)})
+                    try:
+                        final = self._load_failed(backend, eng_label, model_label,
+                                                  e, old_engine)
+                    except Exception:                  # 善后本身出错也不能没有终局事件
+                        traceback.print_exc()
+                        self._set_load_err(str(e), e)
+                        final = {"modelReady": False, **self._err_fields()}
+                    old_engine = None                 # 能退的已在 _load_failed 里退了
+                finally:
+                    if once:
+                        self._end_tls_once()
         finally:
             self._loading = False
+            if final is not None:
+                # loadDone：标记「这是加载线程的终局事件」。status 事件还有另一个
+                # 来源——_emit_status()（选择变更时刷新状态点，只带 modelReady）；
+                # 前端若不区分，加载途中的一次选择变更会被当成「加载成功」收尾，
+                # 随后真正的失败事件反而被忽略（热切换时原因就这么丢了）。
+                self._emit("status", {**final, "loadDone": True})
+
+    # ── 加载失败的善后（被 _load_worker 的 except 调用；返回终局 status 事件）──
+    def _load_failed(self, backend: str, eng_label: str, model_label: str,
+                     e: Exception, old_engine) -> dict:
+        from applog import log_model, log_error
+        traceback.print_exc()
+        log_error(f"模型加载失败（{eng_label} · {model_label}）", exc=e)
+        head = str(e).splitlines()[0][:110] if str(e) else type(e).__name__
+        download_failed = isinstance(e, ModelDownloadError)
+        # ① 之前加载过的旧引擎还能用 → 退回它（任何失败都一样），原因照样带出去
+        if old_engine is not None:
+            self.engine = old_engine                  # ready 未动，立即可继续转录
+            self._loaded = True
+            self._set_load_err(f"{eng_label} · {model_label} 加载失败，已回退原引擎：{head}",
+                               e, download=download_failed)
+            log_model(f"回退原引擎：{getattr(self, '_active_backend', '?')}")
+            return {"modelReady": True, **self._err_fields()}
+        # ② 下载阶段失败 → 显式报错，不换引擎
+        if download_failed:
+            self._set_load_err(str(e), e, download=True)
+            log_model("下载阶段失败：不换引擎、不改下其它模型（显式报错，issue #13）")
+            return {"modelReady": False, **self._err_fields()}
+        # ③ 引擎本身起不来：没有旧引擎才退回 CPU(OpenVINO)，且不为此下载另一套模型
+        ov_err = None
+        if backend != "openvino":
+            if self._openvino_needs_download():
+                log_model("CrispASR 引擎加载失败；OpenVINO 模型不在本地 → "
+                          "不自动改下另一套模型，显式报错")
+            else:
+                self._emit("progress", {"pct": 0, "status": f"{backend} 加载失败，改用 CPU 核心…"})
+                try:
+                    self._load_openvino()
+                    self._loaded = True
+                    self._active_backend = "openvino"
+                    self._remember_active("openvino", None, self._openvino_labels())
+                    self._set_load_err(f"{backend} 核心加载失败，已退回 CPU(OpenVINO)：{head}", e)
+                    log_model(f"CrispASR 引擎加载失败，已退回 CPU(OpenVINO)：{head}")
+                    return {"modelReady": True, **self._err_fields()}
+                except Exception as e2:
+                    traceback.print_exc()
+                    ov_err = e2
+        # ④ 没有可退的 → 把原因原样报出来，并说明为什么没有自动换引擎
+        msg = str(e)
+        if ov_err is not None:
+            ov_head = (str(ov_err).splitlines()[0][:110] if str(ov_err)
+                       else type(ov_err).__name__)
+            msg += f"\n（已尝试退回 CPU(OpenVINO) 核心，同样失败：{ov_head}）"
+        elif backend != "openvino":
+            msg += ("\n（没有自动改用 OpenVINO（CPU）核心——那需要下载另一套模型。"
+                    "需要的话，请在「推理引擎」里改选后再点「下载并加载模型」。）")
+        self._set_load_err(msg, e)
+        return {"modelReady": False, **self._err_fields()}
+
+    def _set_load_err(self, msg, exc: BaseException | None = None, *,
+                      download: bool = False) -> None:
+        """记下（msg=None 时清掉）上次加载失败的原因及其结构化标记。"""
+        self._load_err = msg
+        if msg is None:
+            self._load_err_meta = None
+        else:
+            self._load_err_meta = {"errorKind": "download" if download else "engine",
+                                   "certUntrusted": _is_cert_untrusted(exc)}
+
+    def _err_fields(self) -> dict:
+        """终局 status 事件里与失败相关的字段（error 非空时 errorKind 才有意义）。"""
+        return {"error": self._load_err,
+                "errorKind": (self._load_err_meta or {}).get("errorKind"),
+                "certUntrusted": bool((self._load_err_meta or {}).get("certUntrusted")),
+                **self._notice_fields()}
+
+    def _notice_fields(self) -> dict:
+        """本次加载里的非致命退路说明（如对齐器没下到、改用后端自带时间轴）。"""
+        return {"warnings": list(self._load_notices)} if self._load_notices else {}
+
+    # ── 「仅此一次」：证书不受信任也继续下载（线程局部、不落盘）────────────
+    def _take_tls_once(self, backend: str) -> bool:
+        """取走这次加载带的「仅此一次」放行（start_load 记下、只在这一趟生效）。"""
+        if not getattr(self, "_tls_once", False):
+            return False
+        self._tls_once = False
+        try:
+            import downloader as _dl
+            _dl.set_tls_insecure_once(True)
+        except Exception:
+            traceback.print_exc()
+            return False
+        try:
+            from applog import log_warn
+            log_warn("使用者选择「仅此一次」：本次加载期间，证书不受信任的下载改为"
+                     f"不验证（backend={backend}；仅本线程、不写设置）")
+        except Exception:
+            pass
+        return True
+
+    @staticmethod
+    def _end_tls_once() -> None:
+        try:
+            import downloader as _dl
+            _dl.clear_tls_insecure_once()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _refresh_crispasr_version(force: bool = False) -> None:
+        """显式发起的 CrispASR 加载前，作废「查询失败得来」的版本缓存。
+
+        启动时查不到最新版本（证书失败／限流／断网）会回退保底版本并缓存，
+        此前整个进程都按它下载（issue #13 日志：回退 0.8.33 → 下载的就是
+        0.8.33）。查询成功的缓存不受影响（进程内仍只查一次）；失败得来的
+        缓存有节流（见 downloader.refresh_crispasr_version），force 则立即作废。
+        """
+        try:
+            import downloader as _dl
+            _dl.refresh_crispasr_version(force=force)
+        except Exception:
+            pass
+
+    def _fetch(self, label: str, fn, *args, **kwargs):
+        """下载阶段统一包装：抛出的任何异常都标成 ModelDownloadError（带文件标签）。
+
+        加载分两段——取文件（下载）与建引擎，_load_worker 据此决定善后。不
+        包装的话 urllib 的 URLError／HTTPError／OSError 会与引擎自身的
+        OSError 混在一起，分不清是网络不通还是引擎起不来。
+        """
+        try:
+            return fn(*args, **kwargs)
+        except ModelDownloadError:
+            raise
+        except Exception as e:
+            raise ModelDownloadError(_download_error_text(label, e),
+                                     cert_untrusted=_is_cert_untrusted(e)) from e
 
     # ── 各核心加载（重用既有引擎类别与 downloader）─────────────
     def _settings_raw(self) -> dict:
@@ -382,7 +576,8 @@ class WebBackend(TranscribeService):
             if not quick_check_1p7b(model_dir):
                 self._log_missing("1.7B 模型", model_dir, missing_files_1p7b(model_dir))
                 self._st("下载 1.7B 模型（约 4.3 GB）…")
-                download_1p7b(model_dir, progress_cb=self._dl_progress)
+                self._fetch("1.7B 模型", download_1p7b, model_dir,
+                            progress_cb=self._dl_progress)
         else:
             # 0.6B：文件缺失时按需补齐（含 VAD onnx）。此前只靠开发环境手工放置，
             # 干净机器上选 0.6B 会直接在 eng.load 崩溃（找不到 audio_encoder_model.xml）。
@@ -390,10 +585,38 @@ class WebBackend(TranscribeService):
             if not quick_check(model_dir):
                 self._log_missing("0.6B 模型", model_dir, missing_files(model_dir))
                 self._st("下载 0.6B 模型（约 1.2 GB）…")
-                download_all(model_dir, progress_cb=self._dl_progress)
+                self._fetch("0.6B 模型", download_all, model_dir,
+                            progress_cb=self._dl_progress)
         eng = core.ASREngine1p7B() if use_17b else core.ASREngine()
         eng.load(device="CPU", model_dir=model_dir, cb=self._st, cpu_threads=cpu_threads)
         self.engine = eng
+
+    def _openvino_needs_download(self) -> bool:
+        """OpenVINO（CPU）核心要用的模型文件是否还缺（与 _load_openvino 同口径）。
+
+        加载失败退回 CPU 核心前先问它：要下载就不退——兜底不该变成改下使用者
+        没选的另一套模型（issue #13）。判定不了也当作要下载，宁可只报错。
+        """
+        try:
+            from downloader import quick_check, quick_check_1p7b
+            s = self._settings_raw()
+            model_dir = Path(s.get("model_dir", str(core._DEFAULT_MODEL_DIR)))
+            if "1.7B" in s.get("cpu_model_size", "0.6B"):
+                return not quick_check_1p7b(model_dir)
+            return not quick_check(model_dir)
+        except Exception:
+            traceback.print_exc()
+            return True
+
+    def _openvino_labels(self):
+        """实际加载的是 OpenVINO 核心时的 (引擎标签, 模型标签)。
+
+        退回 CPU 核心后 settings 里记的仍是 CrispASR 的选择，_current_selection()
+        读出来的是 CrispASR 的标签——旧实现把它当成「实际加载的模型」显示。
+        """
+        s = self._settings_raw()
+        sz = s.get("cpu_model_size", "0.6B")
+        return (_ENGINE_OV, "Qwen3-ASR-1.7B INT8" if "1.7B" in sz else "Qwen3-ASR-0.6B")
 
     def _load_crispasr(self):
         from crisp_engine import CrispAsrEngine
@@ -422,8 +645,8 @@ class WebBackend(TranscribeService):
             issue = crispasr_core_issue(crispasr_dir, variant) or "缺 crispasr.exe"
             log_model(f"CrispASR 加速器不就绪（{crispasr_dir}）：{issue} → 重新下载 zip")
             self._st(f"下载 CrispASR 加速器（{variant}）…")
-            download_crispasr_core(crispasr_dir, progress_cb=self._dl_progress,
-                                   variant=variant)
+            self._fetch(f"CrispASR 加速器（{variant}）", download_crispasr_core, crispasr_dir,
+                        progress_cb=self._dl_progress, variant=variant)
 
         if crisp_model in _QWEN_CASR_MODELS:
             # Qwen3-ASR GGUF（与 OV 模型同置 ov_models/；crisp_engine 依文件名含 "1.7b"
@@ -452,7 +675,8 @@ class WebBackend(TranscribeService):
         if not check_fn(model_dir, qquant):
             self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
             self._st(f"下载 {gguf_label}…")
-            download_fn(model_dir, qquant, progress_cb=self._dl_progress)
+            self._fetch(gguf_label, download_fn, model_dir, qquant,
+                        progress_cb=self._dl_progress)
         aligner_path = None
         if fa_enabled:
             # 对齐器 GGUF 与其它模型同置模型目录：crispasr/ 核心目录在换加速版本／
@@ -462,10 +686,18 @@ class WebBackend(TranscribeService):
             if aligner_path is None:
                 try:
                     self._st("下载时间轴对齐器…")
-                    download_aligner_gguf(model_dir, fa_quant, progress_cb=self._dl_progress)
+                    self._fetch("时间轴对齐器", download_aligner_gguf, model_dir, fa_quant,
+                                progress_cb=self._dl_progress)
                     aligner_path = model_dir / aligner_gguf_filename(fa_quant)
-                except Exception:
-                    aligner_path = None       # 退回后端自带时间轴（FireRed 会在 load 报错）
+                except Exception as err:
+                    # 退回后端自带时间轴（较粗；FireRed 会在 load 报错）。这是
+                    # 有意的软退路，但不再只留一行 traceback：原因随终局
+                    # status 事件的 warnings 字段发给界面显示。
+                    traceback.print_exc()
+                    aligner_path = None
+                    self._load_notices.append(
+                        _download_error_text("时间轴对齐器", err)
+                        + "——本次改用后端自带时间轴（字级时间较粗）。")
         # FireRedASR2 专用：FireRedPunc 标点模型（约 104 MB，与对齐器同置模型目录）。
         # 缺档就按需下载；下载失败则不传（引擎改用 --punc-model none，仍可转录）。
         punc_path = None
@@ -473,10 +705,14 @@ class WebBackend(TranscribeService):
             if not quick_check_firered_punc(model_dir):
                 try:
                     self._st("下载 FireRedPunc 标点模型（约 104 MB）…")
-                    download_firered_punc(model_dir, progress_cb=self._dl_progress)
-                except Exception:
+                    self._fetch("FireRedPunc 标点模型", download_firered_punc, model_dir,
+                                progress_cb=self._dl_progress)
+                except Exception as err:
                     traceback.print_exc()
-                    self._st("FireRedPunc 标点模型下载失败 → 本次输出不带标点（仅按长度断行）")
+                    note = (_download_error_text("FireRedPunc 标点模型", err)
+                            + "——本次输出不带标点（仅按长度断行）。")
+                    self._load_notices.append(note)      # 状态行一闪而过，横幅里再留一份
+                    self._st(note)
             if quick_check_firered_punc(model_dir):
                 punc_path = model_dir / firered_punc_filename()
         eng = CrispAsrEngine()
@@ -504,6 +740,10 @@ class WebBackend(TranscribeService):
             "loading": self._loading,
             "transcribing": self._transcribing,          # 转录中 → 前端禁切换
             "error": self._load_err,
+            # error 非空时的结构化标记：errorKind＝"download"（下载阶段失败）/
+            # "engine"；certUntrusted＝证书验证被拒（界面据此给「仅此一次」入口）
+            "errorKind": (self._load_err_meta or {}).get("errorKind"),
+            "certUntrusted": bool((self._load_err_meta or {}).get("certUntrusted")),
             "backend": self._backend_label(active, "CPU · OpenVINO INT8"),
             "backendKey": self._persisted_backend(),       # 已记住的核心选择
             "activeBackend": active,                        # 实际加载中的核心
@@ -1143,14 +1383,19 @@ class WebBackend(TranscribeService):
             "message": msg,
         }
 
-    def request_load(self) -> dict:
+    def request_load(self, allow_unverified_once: bool = False) -> dict:
         """前端「下载并加载模型」→ 触发背景加载（读已持久化的 backend 选择）。
 
         仅在尚未加载时有效（start_load 内含 guard）。下载/加载进度经 SSE
-        "progress" 事件推送，完成时 "status" 事件 modelReady=True。
+        "progress" 事件推送，完成时 "status" 事件 modelReady=True、loadDone=True；
+        失败时同一事件带 error（及 errorKind / certUntrusted），界面显式显示。
+
+        allow_unverified_once：加载因「证书不受信任」失败后，使用者在横幅上
+        选了「仅此一次」——这一次加载里，证书不受信任的下载改为不验证
+        （线程局部、不写设置；见 start_load 与 downloader.set_tls_insecure_once）。
         """
         already = self._loaded or self._loading
-        self.start_load()
+        self.start_load(allow_unverified_once=allow_unverified_once)
         return {"ok": True, "loading": True, "alreadyLoaded": bool(self._loaded),
                 "wasBusy": bool(already)}
 
@@ -1201,13 +1446,14 @@ class WebBackend(TranscribeService):
         （前端据此隐藏该区块），CrispASR 时列出全部 Vulkan/CUDA/CPU build。
         """
         from downloader import (recommend_crispasr_variant, installed_crispasr_info,
-                                _CRISPASR_VERSION)
+                                _CRISPASR_VERSION, crispasr_version_lookup_failed)
         backend = self._persisted_backend()
         if backend != "crispasr":
             return {"ok": True, "applicable": False, "engine": backend,
                     "options": [], "selected": None, "recommended": None,
                     "reason": "", "hardware": None, "installed": None,
-                    "latest": _CRISPASR_VERSION, "needsDownload": False}
+                    "latest": _CRISPASR_VERSION, "needsDownload": False,
+                    "versionStale": False}
         try:
             info = recommend_crispasr_variant()
         except Exception as e:
@@ -1230,6 +1476,9 @@ class WebBackend(TranscribeService):
             # 已装但版本／版本别不符 → 前端提示「加载时会自动重新下载」
             "needsDownload": (installed.get("version") != _CRISPASR_VERSION
                               or installed.get("variant") != selected),
+            # latest 不是查来的而是回退值（查询失败：证书／限流／断网）→ 前端
+            # 提示「最新版本」暂不可靠；点「下载并加载模型」时会重新查询
+            "versionStale": crispasr_version_lookup_failed(),
         }
 
     def set_accel(self, variant: str) -> dict:
@@ -1653,7 +1902,13 @@ class WebBackend(TranscribeService):
         """把「允许证书不受信任时继续下载」套用到下载模块（默认关）。"""
         try:
             import downloader as _dl
-            _dl.set_tls_insecure(_truthy(ok))
+            on = _truthy(ok)
+            _dl.set_tls_insecure(on)
+            if on:
+                # 开关一开，此前因证书失败的版本查询就能成功：立即作废「查询
+                # 失败」得来的缓存，否则仍按启动时回退的保底版本下载（见
+                # downloader.refresh_crispasr_version）。
+                _dl.refresh_crispasr_version(force=True)
         except Exception:
             pass
 

@@ -36,7 +36,8 @@
    ============================================================ */
 import { state } from "./state.js";            // 跨视图共享可变状态（含 lastStatus/gotoView）
 import * as STTUtil from "./util.js";          // 纯工具（escapeHtml/fmtClock/历史栈/虚拟窗口/卡拉OK游标…）
-import { renderModel, renderHealth, setModelProg, modelMsg, updateLoadBtn }
+import { renderModel, renderHealth, setModelProg, modelMsg, updateLoadBtn,
+         showLoadFailure }
   from "./views/modelView.js";                 // 模型页视图模块（单向依赖：appCore → modelView）
 const { $, $$, T } = STTUtil;                  // 原顶层助手（实现逐字一致）
 const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全局（不 import 不存在的模块）
@@ -96,27 +97,37 @@ const API = window.QwenAPI;                    // 经典脚本 bridge.js 的全�
   function statusTip(s) {
     if (s.loading) return T("status.tipLoading", "正在下载／加载模型…");
     if (!s.modelReady) {
+      let tip;
       if (s.selectedReady === false) {
         // 带判定依据：程序检查的目录 + 缺哪些文件（「明明有模型却说未下载」自查）
         const d = s.selectedDetail;
         if (d) {
-          let tip = T("status.tipNotDownloadedDir",
-                      "所选模型尚未下载——程序检查的目录：\n{dir}", { dir: d.modelDir });
+          tip = T("status.tipNotDownloadedDir",
+                  "所选模型尚未下载——程序检查的目录：\n{dir}", { dir: d.modelDir });
           if (d.coreIssue)
             tip += "\n" + T("status.tipCoreIssue", "加速器：{issue}", { issue: d.coreIssue });
           const miss = (d.missing || []).concat(d.missingCrispasr || []);
           if (miss.length)
             tip += "\n" + T("status.tipMissing", "缺少：{files}", { files:
               miss.slice(0, 3).join("、") + (miss.length > 3 ? "…" : "") });
-          return tip;
+        } else {
+          tip = T("status.tipNotDownloaded", "所选模型尚未下载——到「模型」页点「下载并加载模型」");
         }
-        return T("status.tipNotDownloaded", "所选模型尚未下载——到「模型」页点「下载并加载模型」");
+      } else {
+        tip = T("status.tipNotLoaded", "模型文件已备——到「模型」页点「下载并加载模型」");
       }
-      return T("status.tipNotLoaded", "模型文件已备——到「模型」页点「下载并加载模型」");
+      // 上次加载失败的原因一并挂上：离开模型页后失败横幅不在了，状态点还答得上来
+      if (s.error) tip += "\n" + T("status.tipLastError", "上次加载失败：{e}", { e: s.error });
+      return tip;
     }
     if (s.selectionDiffers) {
-      return T("status.tipSwitch", "已加载：{loaded}\n已选择：{sel}\n到「模型」页点「下载并加载模型」完成切换",
-               { loaded: s.activeModel || "—", sel: s.selectedModel || "—" });
+      const sw = T("status.tipSwitch", "已加载：{loaded}\n已选择：{sel}\n到「模型」页点「下载并加载模型」完成切换",
+                   { loaded: s.activeModel || "—", sel: s.selectedModel || "—" });
+      // 退回的是另一套引擎（如 CrispASR 没起来、退回 OpenVINO）时选择与已加载
+      // 必然不同：旧实现先判「待切换」，失败原因这条就永远显示不出来（issue #13）。
+      return s.error
+        ? T("status.tipFallback", "本次加载失败，已回退旧模型继续使用：{e}", { e: s.error }) + "\n" + sw
+        : sw;
     }
     if (s.error) return T("status.tipFallback", "本次加载失败，已回退旧模型继续使用：{e}", { e: s.error });
     return T("status.tipReady", "当前模型：{m}", { m: s.activeModel || "—" });
@@ -2800,20 +2811,41 @@ export function boot() {
   // 加载完成 → 更新就绪灯 + 语言清单（依引擎）；若为「就地下载并加载」流程 → 收尾
   API.on("status", async (s) => {
     refreshStatus(); loadLanguages();
-    let ready = s && s.modelReady;
+    // 收尾只认加载线程的终局事件（loadDone）。选择变更时后端也推 status（只带
+    // modelReady）——旧实现不区分：热切换途中改一次选择，这条就被当成「加载
+    // 成功」收尾并跳去转录页，随后真正的失败事件反被忽略。
+    if (!s || !s.loadDone) return;
+    let ready = s.modelReady;
     if (ready == null) { try { ready = (await API.getStatus()).modelReady; } catch (e) {} }
+    if (state.modelLoading && s.error) {
+      // 加载失败——含「已退回原引擎／CPU 核心继续使用」（modelReady 仍为 true）。
+      // 旧实现先判 ready：退回成功的分支被当成「模型已就绪」直接跳去转录页，
+      // 失败原因（证书不受信任、怎么处理）只在日志里可见（issue #13）。现在
+      // 留在模型页把原因摆出来；证书被拒的下载失败再给「仅此一次」入口
+      // （横幅与出口按钮见 modelView.showLoadFailure）。
+      state.modelLoading = false;
+      $("#model-progress").hidden = true;
+      showLoadFailure(s);
+      updateLoadBtn();
+      renderHealth();
+      return;
+    }
     if (state.modelLoading && ready) {
       state.modelLoading = false;
       setModelProg(100, T("common.done", "完成"));
       setTimeout(() => { $("#model-progress").hidden = true; }, 800);
-      modelMsg(T("model.readySwitch", "模型已就绪。已为你切换到「语音转文字」。"), "info");
       renderHealth();                 // 自检色点刷新
+      const warns = s.warnings || [];
+      if (warns.length) {
+        // 加载成功但走了退路（如时间轴对齐器没下到、改用后端自带时间轴）：
+        // 留在模型页说明清楚，不假装一切如常；按钮此时已是「前往语音转文字」
+        modelMsg(T("model.readyWithWarnings", "模型已就绪，但本次加载有退路：\n{w}",
+                   { w: warns.join("\n") }), "warn");
+        updateLoadBtn();
+        return;
+      }
+      modelMsg(T("model.readySwitch", "模型已就绪。已为你切换到「语音转文字」。"), "info");
       switchView("file");             // 完成 → 进入转录页
-    } else if (s && s.error && state.modelLoading) {
-      state.modelLoading = false;
-      $("#model-progress").hidden = true;
-      modelMsg(T("model.loadFail", "加载失败：") + s.error, "warn");
-      updateLoadBtn();
     }
   });
   (async function init() {

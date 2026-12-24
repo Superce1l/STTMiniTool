@@ -305,10 +305,12 @@
                message: `（展示模式）已选「${core} · ${model}」，点「下载并加载模型」开始` };
     },
     // 首次选定模型 → 就地下载并加载（进度走 SSE "progress"，完成走 "status"）
-    async startLoad() {
-      if (MODE === "web") return apiPost("/api/load", {});
-      // mock：模拟加载完成
-      setTimeout(() => { MOCK.status.modelReady = true; emit("status", { modelReady: true }); }, 1200);
+    // opts.allowUnverifiedOnce：上一次加载因「证书不受信任」失败，使用者在横幅上
+    // 选了「仅此一次」——这一次加载不验证证书（后端线程局部、不写设置）。
+    async startLoad(opts) {
+      if (MODE === "web") return apiPost("/api/load", { allowUnverifiedOnce: !!(opts && opts.allowUnverifiedOnce) });
+      // mock：模拟加载完成（loadDone 与真实后端的终局事件同形）
+      setTimeout(() => { MOCK.status.modelReady = true; emit("status", { modelReady: true, loadDone: true }); }, 1200);
       return { ok: true, loading: true };
     },
     async getLanguages() {

@@ -78,6 +78,10 @@ class StubBackend:
         self.calls.append(("set_settings", patch))
         return dict(patch)
 
+    def request_load(self, allow_unverified_once=False):
+        self.calls.append(("load", allow_unverified_once))
+        return {"ok": True, "loading": True, "alreadyLoaded": False, "wasBusy": False}
+
     def enqueue_from_upload(self, src, name, fields):
         self.calls.append(("enqueue", name, Path(src).read_bytes()))
         return "job-1"
@@ -344,6 +348,39 @@ class TestJsonBody(_ServerCase):
         st, h, _b = self._send("POST", "/api/nope", b'{"a": 1}', ctype="application/json")
         self.assertEqual(st, 404)
         self.assertEqual(h.get("connection"), "close")     # body 未读 → 不能复用连接
+
+
+class TestLoadEndpoint(_ServerCase):
+    """POST /api/load：请求体现在会被读掉（此前原样留在连接上）；「仅此一次」只认真正的布尔。"""
+
+    def test_allow_unverified_once_requires_real_boolean(self):
+        for raw, want in ((b'{"allowUnverifiedOnce": true}', True),
+                          (b'{"allowUnverifiedOnce": "yes"}', False),
+                          (b'{"allowUnverifiedOnce": 1}', False),
+                          (b"{}", False)):
+            self.be.calls.clear()
+            st, _h, _body = self._send("POST", "/api/load", raw, ctype="application/json")
+            self.assertEqual(st, 200, raw)
+            self.assertEqual(self.be.calls, [("load", want)], raw)
+
+    def test_empty_body_ok_and_connection_stays_usable(self):
+        st, _h, _b = self._send("POST", "/api/load", b"", ctype="application/json")
+        self.assertEqual(st, 200)
+        self.assertEqual(self.be.calls, [("load", False)])
+        # 同一条 keep-alive 连接上紧接着的下一个请求不受残留请求体影响
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/api/load", body=b"{}",
+                         headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+            conn.request("GET", "/api/status")
+            r = conn.getresponse()
+            data = r.read()
+            self.assertEqual(r.status, 200, data)
+        finally:
+            conn.close()
 
 
 class TestErrorHandling(_ServerCase):

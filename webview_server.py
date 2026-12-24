@@ -578,7 +578,11 @@ class WebViewServer:
                         return self._json(server.backend.set_accel(
                             self._read_json_body().get("variant")))
                     if path == "/api/load":           # 首次选定模型 → 就地下载并加载
-                        return self._json(server.backend.request_load())
+                        # allowUnverifiedOnce：加载因「证书不受信任」失败后，使用者
+                        # 在横幅上选了「仅此一次」。只认真正的布尔（字符串不算）。
+                        body = self._read_json_body()
+                        return self._json(server.backend.request_load(
+                            allow_unverified_once=(body.get("allowUnverifiedOnce") is True)))
                     if path == "/api/browse-folder":  # 原生「选择文件夹」对话框
                         body = self._read_json_body()
                         return self._json(server.backend.browse_folder(

@@ -883,6 +883,13 @@ textarea.input { height: auto; resize: vertical; min-height: 84px; padding: 10px
 }
 .banner-x:hover { opacity: 1; }
 .banner-x:focus-visible { outline: 1px solid currentColor; outline-offset: 1px; }
+/* 横幅里的操作按钮（如加载失败后的「仅此一次」）：按钮不收缩、靠右成排，正文
+   占满余宽并可收窄换行（min-width:0），窄窗口下先折的是正文 */
+#model-msg .banner > div:first-of-type { flex: 1 1 160px; min-width: 0; }
+.banner-actions {
+  margin-left: auto; align-self: center; flex: 0 0 auto;
+  display: flex; gap: 8px; justify-content: flex-end;
+}
 #rec-perm-help { margin: 10px 0 0; }
 
 /* 设备 */

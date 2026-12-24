@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 import ssl
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -53,7 +55,31 @@ def set_tls_insecure(ok: bool) -> None:
 
 
 def _tls_insecure_ok() -> bool:
-    return bool(_TLS_INSECURE_OK)
+    return bool(_TLS_INSECURE_OK) or bool(getattr(_TLS_ONCE, "ok", False))
+
+
+# 「仅此一次」：加载失败横幅上的「不验证证书继续下载」（issue #13）。与持久化
+# 开关分开存——线程局部，只对发起模型加载的那条线程、且只在这一次加载期间
+# 生效；加载结束即清，不落盘。HTTP 处理线程等并发跑的其它下载不受影响。
+_TLS_ONCE = threading.local()
+
+
+def set_tls_insecure_once(ok: bool = True) -> None:
+    """打开／关闭本线程的「仅此一次」放行（webview_backend._load_worker 在
+    一次加载的开头与结尾各调一次）。"""
+    _TLS_ONCE.ok = bool(ok)
+
+
+def clear_tls_insecure_once() -> None:
+    _TLS_ONCE.ok = False
+
+
+class TlsUntrustedError(RuntimeError):
+    """HTTPS 证书验证失败，且这个下载没有哈希保护 → 拒绝自动改用「不验证」。
+
+    独立成类：调用端（webview_backend._load_worker）据此判断该不该给出
+    「仅此一次」入口。仍是 RuntimeError，旧调用端的 except 不受影响。
+    """
 
 
 def _ssl_ctx_unverified() -> ssl.SSLContext:
@@ -554,7 +580,8 @@ def download_1p7b(model_dir: Path, progress_cb=None):
 
 # ── CrispASR 核心：多加速版本（Vulkan / CUDA / CPU）─────────────────────
 # 不再固定版本：下载时向 GitHub API 查询最新 release（结果缓存于内存，
-# 进程生命周期内只查一次），失败或离线时回退到 _CRISPASR_FALLBACK_VERSION。
+# 进程生命周期内只查一次），失败或离线时沿用本机已安装版本，没有安装纪录才
+# 回退到 _CRISPASR_FALLBACK_VERSION。
 # 资产命名跨版本一致（crispasr-windows-x86_64-<variant>.zip），故只需替换
 # tag 段即可。GitHub 来源不套用 HF 镜像。
 #
@@ -562,10 +589,34 @@ def download_1p7b(model_dir: Path, progress_cb=None):
 # 所以 AMD 与 Intel 显卡的最佳解就是 Vulkan；只有 NVIDIA 才多一条 CUDA 可选。
 # CUDA 包含 runtime DLL（cudart/cublas/cublasLt）故体积极大，是否值得换那点速度
 # 由使用者自己在「推理加速版本」决定，我们只负责推荐。
-_CRISPASR_FALLBACK_VERSION = "0.8.33"      # API 不可达时的保底版本
+# API 不可达（证书失败／限流／断网）且本机没有任何安装纪录时的保底版本。只在
+# 查不到最新版本时才会被下载，所以取「对本工具验证得最充分的最新核心」，宁可
+# 落后一个小版本也不押没验证过的发布：
+#   • 下限 0.8.58：0.8.57+ 才有 Cohere Transcribe 2（--backend cohere_v2），
+#     0.8.58+ 才有 FireRedASR2-AED（--backend firered-asr）；低于它，目录里
+#     这两个后端必然起不来；
+#   • 0.8.59 修了 Qwen3 `-l auto` 解码失控与 Windows 非 ASCII 路径；
+#   • 0.8.60 修了 Cohere Transcribe 2 的复读循环——v2.5.2 的真机与冻结包实测
+#     用的就是它（见 docs/release-notes-v2.5.2.md）；
+#   • 0.8.61（当前最新）对本工具没有功能增量：新模型不在目录里；`--server`
+#     的改动只涉及本工具不用的 WebSocket 端点（实测仍只监听 127.0.0.1）。
+#   0.8.60 与 0.8.61 均已在 GTX 1660 SUPER / Vulkan 版上经本工具引擎实测通过：
+#   Qwen3+对齐器、Cohere Transcribe 2 Nano、FireRed+标点的文件转录（中英文）
+#   与常驻 --server 实时分段。取 0.8.60 是因为它另有 v2.5.2 的真机与冻结包
+#   实测记录（Cohere 全系量化、FireRed、命令行）；要改成 0.8.61 只是换这一行。
+# 换值前先确认五个加速版本的 zip 都在该 release 里（资产名跨版本一致）：
+#   https://github.com/CrispStrobe/CrispASR/releases/tag/v<版本>
+# 旧值 0.8.33 是「核心固定版本」时代的遗留（见 version.py 2.4.0 条）。
+_CRISPASR_FALLBACK_VERSION = "0.8.60"      # API 不可达时的保底版本
 _CRISPASR_REPO_API = ("https://api.github.com/repos/CrispStrobe/CrispASR/"
                       "releases/latest")
 _crispasr_ver_cache: str | None = None     # 进程级缓存；None＝尚未解析
+# 缓存值是否来自一次**失败**的查询（保底版本／已装版本）。为 True 时
+# refresh_crispasr_version() 会丢掉缓存让下次重新查询；查询成功的缓存照旧
+# 进程内只查一次。
+_crispasr_ver_failed = False
+_crispasr_ver_failed_at = 0.0              # 那次失败的时刻（monotonic），重试节流用
+_CRISPASR_VER_RETRY_SECS = 300             # 查询失败后，显式加载时至少隔这么久才重查
 _CRISPASR_API_TIMEOUT = 10                 # 秒；启动页查询不能久等
 
 
@@ -574,16 +625,23 @@ def crispasr_version() -> str:
 
     优先取 GitHub 最新 release 的 tag（v0.8.34 → 0.8.34）；网络失败／超时／
     响应异常时回退：① 本机已安装版本（crispasr_build.json 纪录）——版本查询
-    失败常是 API 限流（403），此时假定已装版本即所需版本，避免保底旧版本
-    触发 quick_check 判「过期」→ 把刚装好的核心重复下载一遍（用户反馈实录：
-    403 → 回退 0.8.33 → 已装的 0.8.38 每次加载都重下 35MB zip）；② 都没有
-    时才用 _CRISPASR_FALLBACK_VERSION。结果缓存，进程内只查一次
-    （GPU 页／自检页／下载会重复调用，不能每次都打 API）。
+    失败常是 API 限流（403）或断网，此时假定已装版本即所需版本，避免触发
+    quick_check 判「过期」→ 把刚装好的核心重复下载一遍，或离线时把能用的核心
+    判成「需要下载」（用户反馈实录：403 → 回退 0.8.33 → 已装的 0.8.38 每次加载
+    都重下 35MB zip）；② 没有任何安装纪录时才用 _CRISPASR_FALLBACK_VERSION
+    （它只管「什么都没装」的机器，所以已装版本再旧也不拿它去顶）。结果缓存，
+    进程内只查一次（GPU 页／自检页／下载会重复调用，不能每次都打 API）。
+
+    回退只记日志、界面上看不出来，所以失败得来的缓存可被显式作废：
+    refresh_crispasr_version()（使用者发起加载、打开「允许证书不受信任」时
+    调用）。否则启动时失败一次，整个进程都钉在保底版本上——issue #13 的
+    日志正是如此：证书失败 → 回退 0.8.33 → 随后下载的就是 0.8.33。
     """
-    global _crispasr_ver_cache
+    global _crispasr_ver_cache, _crispasr_ver_failed, _crispasr_ver_failed_at
     if _crispasr_ver_cache is not None:
         return _crispasr_ver_cache
     ver = _CRISPASR_FALLBACK_VERSION
+    failed = False
     try:
         import json as _json
         req = urllib.request.Request(
@@ -594,6 +652,7 @@ def crispasr_version() -> str:
         except urllib.error.URLError as e:
             # 证书验证失败（企业代理重签 TLS）→ 仅在使用者显式允许时降级重试
             # （版本号没有哈希保护，被篡改即可把人钉在任意旧版本上、反复重下）。
+            # 「仅此一次」的同一次加载里也算允许（线程级，见 set_tls_insecure_once）。
             # 其他网络错误原样抛出走 fallback。
             reason = getattr(e, "reason", None)
             is_cert = isinstance(reason, ssl.SSLCertVerificationError) or \
@@ -610,9 +669,19 @@ def crispasr_version() -> str:
             tag = (_json.loads(resp.read().decode("utf-8")).get("tag_name") or "").strip()
         if tag.lower().startswith("v") and tag[1:].replace(".", "").isdigit():
             ver = tag[1:]
+        else:
+            # 响应里没有可识别的 tag_name（限流页／接口变更）：旧实现不声不响地
+            # 用保底版本，这里同样记为「查询失败」并留痕。
+            failed = True
+            from applog import log_error
+            log_error(f"CrispASR 版本查询：响应里没有可识别的 tag_name（{tag!r}），"
+                      f"回退保底版本 {ver}", exc=None)
     except Exception as err:
-        # 离线／限流 → 先看本机已装版本（与已装核心一致即不必重下），
-        # 没有任何安装纪录才退回保底版本。留痕以便诊断。
+        failed = True
+        # 离线／限流 → 先看本机已装版本（与已装核心一致即不必重下），哪怕它低于
+        # 保底版本：查询失败多半伴随断网／被墙，这时升级本来就下不动，装好的
+        # 核心能用就用（保底版本只管「什么都没装」的机器）。没有任何安装纪录才
+        # 退回保底版本。留痕以便诊断。
         from applog import log_error
         installed = installed_crispasr_info(_CRISPASR_DEFAULT_DIR).get("version")
         if installed:
@@ -620,8 +689,32 @@ def crispasr_version() -> str:
             log_error(f"CrispASR 版本查询失败，沿用已安装版本 {ver}", exc=err)
         else:
             log_error(f"CrispASR 版本查询失败，回退保底版本 {ver}", exc=err)
+    _crispasr_ver_failed = failed
+    if failed:
+        _crispasr_ver_failed_at = time.monotonic()
     _crispasr_ver_cache = ver
     return ver
+
+
+def refresh_crispasr_version(force: bool = False) -> None:
+    """上次版本查询失败过 → 丢掉缓存，下次 crispasr_version() 重新查询。
+
+    查询成功的缓存不动（进程内只查一次的约定不变）。失败得来的缓存默认
+    **节流**：距那次失败不到 _CRISPASR_VER_RETRY_SECS 秒不再重查——GitHub
+    不可达时每次重查都要等到超时，不能让每次显式加载都白等这么久。
+    force=True（使用者刚改变了网络策略：「仅此一次」／打开开关）立即作废。
+    """
+    global _crispasr_ver_cache
+    if not _crispasr_ver_failed:
+        return
+    if force or time.monotonic() - _crispasr_ver_failed_at >= _CRISPASR_VER_RETRY_SECS:
+        _crispasr_ver_cache = None
+
+
+def crispasr_version_lookup_failed() -> bool:
+    """当前版本号是否来自一次失败的查询（界面据此提示「最新版本」不可靠）。"""
+    crispasr_version()                  # 尚未解析过 → 先解析，再看标志
+    return bool(_crispasr_ver_failed)
 
 
 def _crispasr_rel_base() -> str:
@@ -1831,11 +1924,12 @@ def _download_file_impl(url: str, dest: Path, progress_cb=None,
         # 一旦自动降级，攻击者就能原样替换内容（首次下载的 CrispASR 核心
         # zip 是 TOFU、尚无 pin；OpenVINO 的 xml/vocab 等小文件不在清单里）。
         # 默认只对「有清单哈希或 pin」的下载自动降级——完整性由 SHA256 保证；
-        # 其余必须使用者显式开启（设置里的「允许证书不受信任时继续下载」）。
+        # 其余必须使用者显式开启（设置里的「允许证书不受信任时继续下载」），
+        # 或在加载失败后点「仅此一次」（本线程一次性放行，见 set_tls_insecure_once）。
         if expected is None and not _tls_insecure_ok():
             log_error("HTTPS 证书验证失败，且该文件没有哈希保护，已拒绝自动降级："
                       f"{url}", exc=None)
-            raise RuntimeError(
+            raise TlsUntrustedError(
                 "HTTPS 证书验证失败（企业／校园网的 HTTPS 代理重签了证书，或网络"
                 "被劫持）。这个文件没有哈希校验保护，为防止被替换，不再自动改为"
                 "「不验证」下载。确认所在网络可信后，可在设置里开启「允许证书不受"

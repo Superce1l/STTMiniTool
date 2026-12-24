@@ -12,7 +12,7 @@
    对 appCore 的反向需求（零反向 import）：
    - 「前往语音转文字」→ 经 state.gotoView 回调（appCore.boot() 注入 switchView）
    - appCore → 本模块为单向 import：renderModel/renderHealth/setModelProg/
-     modelMsg/updateLoadBtn
+     modelMsg/updateLoadBtn/beginLoad/showLoadFailure
    ============================================================ */
 import { state } from "../state.js";
 import * as STTUtil from "../util.js";
@@ -22,6 +22,12 @@ const API = window.QwenAPI;   // 经典脚本 bridge.js 的全局（不得 impor
 let _modelOpt = null;     // 最近一次 getModelOptions 结果
 let _curCore = null;      // 目前选中的核心标签
 let _applied = { core: null, model: null };   // 最近一次套用成功的（核心, 模型）
+
+// 横幅（accelMsg / modelMsg）共用的图标与正文渲染
+const _BANNER_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>`;
+// 横幅正文：转义后把换行还原成 <br>（后端消息里的 "\n（没有自动改用…）" 这类
+// 补充说明要另起一行才读得出来）
+function _bannerText(text) { return STTUtil.escapeHtml(text).replace(/\n/g, "<br>"); }
 
 // ── 系统自检：每核心 × 每能力，显示 Green/Yellow/Red ──────────────
 export async function renderHealth() {
@@ -91,6 +97,10 @@ export async function renderModel() {
     renderCoreCards();
     populateModels(_curCore, _modelOpt.current.model);
     modelMsg("", null);
+    // 上次加载失败的原因不因离开再回到本页而消失（状态快照来自 appCore 的
+    // refreshStatus；加载进行中不重放旧错误）
+    const ls = state.lastStatus;
+    if (ls && ls.error && !ls.loading) showLoadFailure(ls);
   } catch (e) {}
   // 检测设备 + 诊断。设备检测（WMI / nvidia-smi）可能失败也可能很慢：失败时
   // 给一行说明，而不是让整段后续渲染（加速版本、按钮文案）一起落空。
@@ -201,17 +211,33 @@ async function renderAccel() {
       const t = rb.querySelector("div"); if (t) t.textContent = a.reason;
     } else rb.hidden = true;
   }
-  accelMsg(a.needsDownload
-    ? T("model.accelNeeds", "加速器尚未下载或版本不符（最新 {v}），点「下载并加载模型」时会一并取得。", { v: a.latest })
-    : "", "info");
+  const [accelLevel, accelText] = _accelBanner(a);
+  accelMsg(accelText, accelLevel);
   return !!a.needsDownload;   // 供 updateLoadBtn 对齐按钮文案（提示让你下载时，按钮不能再是「前往」）
+}
+// 加速版本区块的提示文案：(level, text)。版本号查不到时先说这件事——此时
+// 「最新 x.y.z」是回退值，照常显示「版本不符（最新 0.8.33）」会把人带偏
+// （issue #13 日志：证书失败 → 回退 0.8.33）。点「下载并加载模型」时后端会重新查询。
+function _accelBanner(a) {
+  if (a.versionStale) {
+    let text = T("accel.versionStale",
+      "未能查到 CrispASR 最新版本（网络不可达或证书问题），暂按 {v} 处理；点「下载并加载模型」时会重新查询。",
+      { v: a.latest });
+    if (a.needsDownload)
+      text += "\n" + T("accel.needsDownloadNoVer",
+        "加速器尚未下载或版本不符，点「下载并加载模型」时会一并取得。");
+    return ["warn", text];
+  }
+  return ["info", a.needsDownload
+    ? T("model.accelNeeds", "加速器尚未下载或版本不符（最新 {v}），点「下载并加载模型」时会一并取得。", { v: a.latest })
+    : ""];
 }
 function accelMsg(text, level) {
   const el = $("#accel-msg"); if (!el) return;
   if (!text) { el.hidden = true; el.innerHTML = ""; return; }
   el.hidden = false; el.style.marginTop = "10px";
   el.className = "banner " + (level === "warn" ? "banner-warn" : "banner-info");
-  el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg><div>${STTUtil.escapeHtml(text)}</div>`;
+  el.innerHTML = `${_BANNER_ICON}<div>${_bannerText(text)}</div>`;
 }
 const _accelHost = $("#accel-cards");
 if (_accelHost) _accelHost.addEventListener("click", async e => {
@@ -295,27 +321,65 @@ export async function updateLoadBtn(res, accelNeeds) {
   // 选择有变化（或尚未加载）→ 热切换：就地下载并加载
   btn.disabled = false; btn.textContent = T("model.load", "下载并加载模型"); btn.dataset.act = "load";
 }
-$("#btn-model-load") && $("#btn-model-load").addEventListener("click", async () => {
+// ── 发起「下载并加载」──────────────────────────────────────────────
+// 页面状态（按钮 / 进度条 / 提示）与后端 start_load 一起走；横幅上的「仅此一次」
+// 重试同一个入口（带 opts.allowUnverifiedOnce）。
+export async function beginLoad(opts) {
   const btn = $("#btn-model-load");
-  if (btn.dataset.act === "goto") { if (state.gotoView) state.gotoView("file"); return; }
+  if (!btn || state.modelLoading) return;
   state.modelLoading = true; btn.disabled = true; btn.textContent = T("model.loading", "下载／加载中…");
   $("#model-progress").hidden = false;
   setModelProg(0, T("model.prepLoad", "准备加载…"));
   modelMsg(T("model.loadingHint", "正在下载并加载模型，请稍候——可留在本页观看进度。"), "info");
-  try { await API.startLoad(); }
+  try { await API.startLoad(opts); }
   catch (err) { state.modelLoading = false; modelMsg(T("model.loadFail", "加载失败：") + (err.message || err), "warn"); updateLoadBtn(); }
+}
+$("#btn-model-load") && $("#btn-model-load").addEventListener("click", () => {
+  const btn = $("#btn-model-load");
+  if (btn.dataset.act === "goto") { if (state.gotoView) state.gotoView("file"); return; }
+  beginLoad();
 });
 export function setModelProg(pct, status) {
   $("#model-prog-bar").style.width = pct + "%";
   $("#model-prog-pct").textContent = Math.round(pct) + "%";
   if (status != null) $("#model-prog-status").textContent = status;
 }
-export function modelMsg(text, level) {
+// actions（可选）：[{ label, onClick }]——渲染成横幅右侧的按钮，如加载失败后的
+// 「仅此一次：不验证证书继续下载」。
+export function modelMsg(text, level, actions) {
   const el = $("#model-msg");
   if (!text) { el.hidden = true; el.innerHTML = ""; return; }
   el.hidden = false; el.style.marginTop = "10px";
   el.className = "banner " + (level === "warn" ? "banner-warn" : "banner-info");
-  el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg><div>${STTUtil.escapeHtml(text)}</div>`;
+  // 一律 ghost（细描边）：这是安全相关的出口，不做实心主按钮去抢注意力
+  const acts = (actions || []).map((a, i) =>
+    `<button type="button" class="btn btn-sm btn-ghost" data-act="${i}">${STTUtil.escapeHtml(a.label)}</button>`);
+  el.innerHTML = `${_BANNER_ICON}<div>${_bannerText(text)}</div>` +
+    (acts.length ? `<div class="banner-actions">${acts.join("")}</div>` : "");
+  (actions || []).forEach((a, i) => {
+    const b = el.querySelector(`[data-act="${i}"]`);
+    if (b) b.addEventListener("click", a.onClick);
+  });
+}
+// 加载失败的横幅：原因原样显示；「证书不受信任且没有哈希保护」被拒的下载失败
+// 再给两个出口——仅此一次（这一次加载不验证证书，确认后再发）／去设置里长期打开。
+// s 取 status 事件或 /api/status 快照（modelReady / error / errorKind / certUntrusted）。
+export function showLoadFailure(s) {
+  // 退回成功的 error 本身已是完整句子（「…加载失败，已回退原引擎：…」）
+  const text = (s.modelReady ? "" : T("model.loadFail", "加载失败：")) + s.error;
+  const actions = [];
+  if (s.errorKind === "download" && s.certUntrusted) {
+    actions.push({ label: T("model.tlsOnce", "仅此一次：不验证证书继续下载"),
+                   onClick: retryUnverifiedOnce });
+    actions.push({ label: T("model.openSettings", "打开设置"),
+                   onClick: () => { if (state.gotoView) state.gotoView("settings"); } });
+  }
+  modelMsg(text, "warn", actions);
+}
+function retryUnverifiedOnce() {
+  if (!window.confirm(T("model.tlsOnceConfirm",
+    "本次加载期间，证书不受信任的下载将改为「不验证」——只对这一次加载生效，不会写入设置。\n\n请只在确认所在网络可信（公司／校园网代理、杀毒软件替换了证书）时继续。"))) return;
+  beginLoad({ allowUnverifiedOnce: true });
 }
 const ICON_CPU = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>`;
 const ICON_GPU = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 18v2M18 18v2"/></svg>`;
