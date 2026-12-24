@@ -57,13 +57,15 @@ WEBVIEW_VERSION = __version__
 #         缩放）——70 秒音频全流程（37 段 / 2 个说话者）；拖动位移与指针一致、
 #         最大化态拖动先还原再跟随、最大化 / 最小化 / 还原尺寸稳定、八向命中
 #         测试正确、浅色主题顶边无黑条、关闭确认 / 双开保护 / instance.json 清理
-#         正常。mock 数据掩盖、实机才暴露并已修的四处样式问题见
+#         正常。冻结包（onedir / onefile）的 --version、status / profiles、窗口实例
+#         启动 / 窗口形态 / /api/shutdown 清理均已实测，onedir 另跑了真实转录。
+#         mock 数据掩盖、实机才暴露并已修的四处样式问题见
 #         docs/release-notes-v2.5.3.md。
 #   测试：361 → 373 例（tests/test_window_api.py 11 例：/api/window 分发 / 数值清洗 /
 #         最大化矩形钳工作区 / 窗口过程兜底；选择即推 status 1 例）。ruff 通过。
-#   未实测：Windows 11、冻结包（本版改动后未重新打包验证）、CrispASR（GPU）
-#         路径（当天加速器包下载只有几十到一百多 KB/s，543 MB 没下完）、拖到屏幕
-#         边缘贴边分屏（自绘顶栏未做，Win + 方向键可用）。
+#   未实测：Windows 11、onefile 的真实转录、CrispASR（GPU）路径（当天加速器包下载
+#         只有几十到一百多 KB/s，543 MB 没下完）、拖到屏幕边缘贴边分屏（自绘顶栏未做，
+#         Win + 方向键可用）。
 
 # ── 2.5.2 更新汇总（新模型 FireRedASR2-AED + 移除 OpenAI Whisper 系列）──────
 #   模型：新增 FireRedASR2-AED（FireRedTeam，1.1B，Apache-2.0）三个下载选项

@@ -300,8 +300,8 @@ STTMiniTool.exe apply fixed.json --base work.json -o final.srt
   fallback 窗口不显示按钮；
 - 🐛 **修复**：模型页改选另一核心后顶栏状态点立即翻「待切换」；无标题栏窗口最大化盖住
   任务栏、还原后窗口自己撑大一圈、浅色主题顶边一条黑条、启动先闪一下系统标题栏；
-- 🧪 **测试** 361 → 373 例；实机在 150% 与 100% 两种缩放下各验一遍（范围与未测项见
-  发行说明；**冻结包本版尚未重新打包验证**）。
+- 🧪 **测试** 361 → 373 例；实机在 150% 与 100% 两种缩放下各验一遍；冻结包 onedir /
+  onefile 均已实测（含 onedir 真实转录；范围与未测项见发行说明）。
 
 更早的版本见 [GitHub Releases](https://github.com/Superce1l/STTMiniTool/releases)
 与 `docs/` 下各版的 `release-notes-*.md`。

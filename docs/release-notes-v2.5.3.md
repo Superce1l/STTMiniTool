@@ -84,8 +84,17 @@
 - mock 模式下用无头 Edge 逐页截图核对四视图 × 深浅色 × 中英文 × 150% 缩放，无 JS 异常、
   无横向溢出（`docs/design/screens/`）。
 - README 的六张界面图已换成实机截图（`readme/*.png`，256 色量化）。
-- **未实测**：Windows 11；PyInstaller 冻结包（本版改动后**没有重新打包验证**，发发行版前
-  请先跑一遍 `build_webview.bat` 的产物）；CrispASR（GPU）路径（当天加速器包下载只有
+- PyInstaller 冻结包（`build_webview.bat`，onedir 176.8 MB / onefile 173.8 MB；隔离目录运行，
+  不碰开发目录的设置与模型）：
+  - 命令行：`--version` 报 2.5.3；`status --json` / `profiles --json` 正常（含 FireRedASR2 自检项、
+    无 Whisper）；onedir **真实转录** 70 秒中英混合 TTS 样本（OpenVINO CPU，10 段，SRT 落盘，
+    `ok: true`）；
+  - 窗口实例（onedir 与 onefile 各一遍，接口与窗口形态实测）：启动 0.7 秒写出界面地址
+    （onefile 含约 4 秒解压），`/api/status` 版本 2.5.3；`/api/window` 回 `native:true`；
+    窗口无系统标题栏、客户区顶边与窗口顶边重合、大小两档图标已挂、顶边命中为 `HTTOP`；
+    `/api/shutdown` 回 200、进程退出、无残留 `STTMiniTool.exe` / `crispasr.exe`、onefile 的
+    `_MEI` 解压目录已清理；程序目录只多出 `settings.json` 与 `logs\`。
+- **未实测**：Windows 11；onefile 的真实转录；CrispASR（GPU）路径（当天加速器包下载只有
   几十到一百多 KB/s，543 MB 没下完，加载按钮会一直停在「下载／加载中…」，可重启后换
   OpenVINO）；真实任务栏上的图标截图（会话显示器断开时取不到，改为核对窗口图标句柄）。
 
