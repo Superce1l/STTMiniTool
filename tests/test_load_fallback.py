@@ -436,10 +436,15 @@ class TestAllowUnverifiedOnce(_LoadCase):
         self.assertIsNone(seen["cache"])
 
     def test_explicit_load_retries_failed_version_lookup_after_throttle_window(self):
-        """显式发起的 CrispASR 加载会作废「查询失败得来」的版本缓存（issue 日志：0.8.33）。"""
+        """显式发起的 CrispASR 加载会作废「查询失败得来」的版本缓存（issue 日志：0.8.33）。
+
+        「早就失败过」要用相对时间写：CI 的 Windows runner 是刚开机的虚拟机，
+        time.monotonic() 可能还不到节流窗口的秒数，写死 0.0 并不代表「很久以前」。
+        """
+        long_ago = time.monotonic() - D._CRISPASR_VER_RETRY_SECS - 1
         with mock.patch.object(D, "_crispasr_ver_cache", "0.8.33"), \
              mock.patch.object(D, "_crispasr_ver_failed", True), \
-             mock.patch.object(D, "_crispasr_ver_failed_at", 0.0):     # 早就失败过了
+             mock.patch.object(D, "_crispasr_ver_failed_at", long_ago):
             self._crisp_ok()
             self.be._load_worker()
             self.assertIsNone(D._crispasr_ver_cache)     # 已作废，下次用到时重新查询
@@ -577,17 +582,29 @@ class TestDownloaderSupport(unittest.TestCase):
         self.assertEqual(D._crispasr_ver_cache, "0.8.99")
 
     def test_failed_version_lookup_retried_after_throttle_window(self):
+        """节流窗口：刚失败不重查，过了窗口才重查。
+
+        时钟从一个很小的开机时间起算——CI 的 Windows runner 是刚开机的虚拟机，
+        time.monotonic() 可能还不到 _CRISPASR_VER_RETRY_SECS 秒，节流不能依赖
+        「单调时钟的绝对值很大」。
+        """
         def lookup_failed(req, timeout=None, context=None):
             raise urllib.error.URLError(OSError(10060, "连接尝试失败"))
-        with mock.patch.object(D.urllib.request, "urlopen", side_effect=lookup_failed), \
+        boot = 120.0                                            # 开机才两分钟
+        with mock.patch.object(D.time, "monotonic", return_value=boot) as clock, \
+             mock.patch.object(D.urllib.request, "urlopen", side_effect=lookup_failed), \
              mock.patch.object(D, "installed_crispasr_info", return_value={}):
-            D.crispasr_version()
+            D.crispasr_version()                                # 失败一次 → 回退并缓存
             self.assertEqual(D._crispasr_ver_cache, D._CRISPASR_FALLBACK_VERSION)
-            D._crispasr_ver_failed_at -= D._CRISPASR_VER_RETRY_SECS + 1   # 过了节流窗口
+            self.assertEqual(D._crispasr_ver_failed_at, boot)
+            D.refresh_crispasr_version()                        # 窗口内：不动
+            self.assertEqual(D._crispasr_ver_cache, D._CRISPASR_FALLBACK_VERSION)
+            clock.return_value = boot + D._CRISPASR_VER_RETRY_SECS + 1   # 过了节流窗口
             D.refresh_crispasr_version()
             self.assertIsNone(D._crispasr_ver_cache)
-            D.crispasr_version()                           # 下次用到时重新查询（这里仍失败 → 再次回退）
+            D.crispasr_version()                                # 下次用到时重新查询（这里仍失败 → 再次回退）
             self.assertEqual(D._crispasr_ver_cache, D._CRISPASR_FALLBACK_VERSION)
+            self.assertEqual(D._crispasr_ver_failed_at, clock.return_value)
             self.assertTrue(D.crispasr_version_lookup_failed())
 
     def test_version_lookup_cert_failure_uses_once_allowance(self):
