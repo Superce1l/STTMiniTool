@@ -863,6 +863,22 @@ textarea.input { height: auto; resize: vertical; min-height: 84px; padding: 10px
 .model-load-row { display: flex; align-items: center; gap: 16px; margin-top: 24px; flex-wrap: wrap; }
 .model-load-row .progress { flex: 1; min-width: 200px; margin: 0; }
 
+/* 自选外部 GGUF 面板（issue #12）：两列表单 + 提示条 + 「套用」行；仅选中该目录项时显示 */
+.custom-panel {
+  margin-top: 14px; padding: 12px 14px 14px;
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg-2);
+}
+.custom-panel[hidden] { display: none; }
+.custom-panel > .sec-title { margin-top: 0; }
+.custom-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
+.custom-grid label { display: grid; gap: 6px; min-width: 0; }
+.custom-grid label.span2 { grid-column: 1 / -1; }
+.custom-grid .t { font-size: 12px; color: var(--muted); }
+.custom-grid .with-browse .input { width: 100%; }
+.custom-grid .select { width: 100%; }
+.custom-panel .banner { margin-top: 12px; }
+.custom-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+
 /* 横幅：左侧 2px 语义色规线 + 浮起底 */
 .banner {
   display: flex; gap: 10px; align-items: flex-start;

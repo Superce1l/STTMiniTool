@@ -104,6 +104,15 @@ class StubBackend:
     def close_queue(self):
         pass
 
+    # 自选外部 GGUF（issue #12）相关路由的桩：只记录调用
+    def set_custom_model(self, model="", backend="auto", aligner=""):
+        self.calls.append(("custom_model", model, backend, aligner))
+        return {"ok": True, "echo": [model, backend, aligner]}
+
+    def browse_file(self, start="", title="选择文件", kind="exe"):
+        self.calls.append(("browse_file", start, title, kind))
+        return {"ok": False, "path": "", "kind": kind}
+
 
 class _ServerCase(unittest.TestCase):
     @classmethod
@@ -392,6 +401,35 @@ class TestErrorHandling(_ServerCase):
         # 之后的请求照常
         self.be.fail_status = False
         self.assertEqual(self._send("GET", "/api/status")[0], 200)
+
+
+class TestCustomModelRoutes(_ServerCase):
+    """自选外部 GGUF（issue #12）：/api/custom-model 三参数透传；/api/browse-file 的 kind 透传。"""
+
+    def _post_json(self, path, obj):
+        return self._send("POST", path, json.dumps(obj).encode("utf-8"),
+                          ctype="application/json")
+
+    def test_custom_model_passes_three_fields(self):
+        body = {"model": "D:/m/x.gguf", "backend": "qwen3-1.7b", "aligner": "off"}
+        st, _h, raw = self._post_json("/api/custom-model", body)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw), {"ok": True, "echo": ["D:/m/x.gguf", "qwen3-1.7b", "off"]})
+        self.assertEqual(self.be.calls, [("custom_model", "D:/m/x.gguf", "qwen3-1.7b", "off")])
+        # 缺省：backend → auto、aligner → ""（None 也归一，不让 None 流进后端）
+        self.be.calls.clear()
+        st, _h, _raw = self._post_json("/api/custom-model", {"model": "D:/m/y.gguf"})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.be.calls, [("custom_model", "D:/m/y.gguf", "auto", "")])
+
+    def test_browse_file_kind_is_forwarded(self):
+        st, _h, raw = self._post_json("/api/browse-file", {"start": "D:/m", "kind": "gguf"})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["kind"], "gguf")
+        self.assertEqual(self.be.calls[-1], ("browse_file", "D:/m", "选择文件", "gguf"))
+        # 不给 kind → 沿用旧的 exe 过滤（FFmpeg 路径选择）
+        self._post_json("/api/browse-file", {})
+        self.assertEqual(self.be.calls[-1], ("browse_file", "", "选择文件", "exe"))
 
 
 class TestRange(_ServerCase):

@@ -20,6 +20,8 @@
 子命令
 ------
   transcribe <音频…>   转录，输出 SRT／TXT／JSON
+                       --gguf <主模型.gguf> [--backend 架构] [--aligner 对齐器.gguf|off]
+                       自选外部 GGUF（issue #12）：主模型 + 对齐器随心配，只影响这一次执行
   apply <edited.json>  把（Agent 校正过的）text 按 index 写回，**保留原时间轴**
   status               核心／模型／加速版本就绪状况
   profiles             可用的用途 profile 清单
@@ -92,7 +94,8 @@ def _make_backend(args):
     import app as core
     from webview_backend import WebBackend
 
-    if getattr(args, "profile", None) or getattr(args, "persist", False) is False:
+    if getattr(args, "profile", None) or getattr(args, "gguf", None) \
+            or getattr(args, "persist", False) is False:
         # 没有 --persist 就一律用临时设置副本，确保 CLI 不会改到 GUI 的设置。
         _use_scratch_settings(core)
 
@@ -103,6 +106,14 @@ def _make_backend(args):
             raise SystemExit(f"未知的 profile：{args.profile}（用 `profiles` 子命令查看）")
         be.set_model(prof["core"], prof["model"])
         _log(f"[profile] {args.profile} → {prof['core']} · {prof['model']}")
+    if getattr(args, "gguf", None):
+        # 自选外部 GGUF（issue #12）：--gguf 主模型 [--backend 架构] [--aligner 对齐器|off]
+        # 只影响这一次执行（与 --profile 同一约束：默认走临时设置副本）。
+        r = be.set_custom_model(args.gguf, getattr(args, "backend", None) or "auto",
+                                getattr(args, "aligner", None) or "")
+        if not r.get("ok"):
+            raise SystemExit(f"自选模型无效：{r.get('error')}")
+        _log(f"[gguf] {args.gguf}（{r['custom']['backend']}）")
     return be, core
 
 
@@ -482,6 +493,13 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--diarize", action="store_true", help="启用说话者分离")
     t.add_argument("--speakers", type=int, help="说话者人数（留空＝自动）")
     t.add_argument("--no-align", action="store_true", help="关闭字级时间轴对齐")
+    t.add_argument("--gguf", help="自选外部 GGUF 主模型（CrispASR 已支持的架构或其微调版），"
+                                  "只影响这一次执行；与 --profile 互斥时以本项为准")
+    t.add_argument("--backend", choices=("auto", "qwen3-1.7b", "qwen3", "cohere_v2", "firered-asr"),
+                   default="auto", help="--gguf 的模型架构（crispasr --backend）；"
+                                        "auto＝按文件名推断")
+    t.add_argument("--aligner", help="--gguf 的时间轴对齐器 GGUF 路径；"
+                                     "off＝不挂对齐器；留空＝默认对齐器")
     t.set_defaults(func=cmd_transcribe)
 
     a = sub.add_parser("apply", parents=[common], help="把校正过的 segments JSON 写回字幕（保留时间轴）")

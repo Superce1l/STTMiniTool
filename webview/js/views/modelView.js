@@ -96,6 +96,7 @@ export async function renderModel() {
     _applied = { core: _curCore, model: _modelOpt.current.model };
     renderCoreCards();
     populateModels(_curCore, _modelOpt.current.model);
+    renderCustomPanel();
     modelMsg("", null);
     // 上次加载失败的原因不因离开再回到本页而消失（状态快照来自 appCore 的
     // refreshStatus；加载进行中不重放旧错误）
@@ -167,6 +168,116 @@ function updateArch() {
   const note = o && o.dataset.note, el = $("#model-note");
   if (note) { el.hidden = false; el.textContent = note; } else { el.hidden = true; el.textContent = ""; }
 }
+
+// ── 自选外部 GGUF（issue #12）：主模型 + 对齐器随心配 ──────────────────
+//   仅当模型下拉选中「自定义外部 GGUF」时显示。面板值来自 getModelOptions().custom
+//   （即 settings 的 crisp_custom_model / _backend / _aligner 三键）；「套用」→
+//   setCustomModel 在后端校验（文件在不在、架构认不认）并落库，之后与目录模型
+//   一样点「下载并加载模型」热切换。浏览走原生文件对话框（kind=gguf）。
+//   对齐器三态：default＝默认 qwen3 ForcedAligner（自动下载）；custom＝自选 GGUF；
+//   off＝不挂（微调模型原生输出繁体等非简体文字时用）。
+const _CUSTOM_FA_DEFAULT = "default", _CUSTOM_FA_CUSTOM = "custom", _CUSTOM_FA_OFF = "off";
+
+function _fillSelect(sel, items, value) {
+  if (!sel) return;
+  sel.innerHTML = "";
+  items.forEach(([v, text]) => {
+    const o = document.createElement("option"); o.value = v; o.textContent = text; sel.appendChild(o);
+  });
+  sel.value = value;
+  if (sel.value !== value && items.length) sel.value = items[0][0];   // 值不在清单 → 回首项
+}
+function _alignerMode(al) {
+  return al === "off" ? _CUSTOM_FA_OFF : (al ? _CUSTOM_FA_CUSTOM : _CUSTOM_FA_DEFAULT);
+}
+function _customForm() {
+  const mode = $("#custom-aligner-mode").value;
+  return {
+    model: $("#custom-model-path").value.trim(),
+    backend: $("#custom-backend").value || "auto",
+    aligner: mode === _CUSTOM_FA_OFF ? "off"
+      : mode === _CUSTOM_FA_CUSTOM ? $("#custom-aligner-path").value.trim() : "",
+  };
+}
+function _syncCustomAlignerRow() {
+  const row = $("#custom-aligner-row"); if (!row) return;
+  row.hidden = $("#custom-aligner-mode").value !== _CUSTOM_FA_CUSTOM;
+}
+// 状态 chip：未选主模型 / 表单有改动未套用（含还没落库的新路径）/ 已落盘的文件不在 / 文件就位
+function _customStateChip() {
+  const el = $("#custom-model-state"); if (!el) return;
+  const c = (_modelOpt && _modelOpt.custom) || {};
+  const f = _customForm();
+  const dirty = f.model !== c.model || f.backend !== c.backend || f.aligner !== c.aligner;
+  let key, cls = "chip chip-muted";
+  if (!c.model && !f.model) key = "model.custom.state.unset";
+  else if (dirty) key = "model.custom.state.unsaved";
+  else if (!c.modelPresent) { key = "model.custom.state.missing"; cls = "chip chip-live"; }
+  else { key = "model.custom.state.ready"; cls = "chip chip-ok"; }
+  el.className = cls; el.textContent = T(key, "");
+}
+export function renderCustomPanel() {
+  const panel = $("#custom-model-panel"); if (!panel || !_modelOpt) return;
+  const c = _modelOpt.custom || {};
+  const isCustom = !!_modelOpt.current && _modelOpt.current.model === c.label;
+  panel.hidden = !isCustom;
+  if (!isCustom) return;
+  const beItems = [["auto", T("model.custom.be.auto", "自动（按文件名推断）")]];
+  (c.backends || []).forEach(b => beItems.push([b, T("model.custom.be." + b, b)]));
+  _fillSelect($("#custom-backend"), beItems, c.backend || "auto");
+  _fillSelect($("#custom-aligner-mode"), [
+    [_CUSTOM_FA_DEFAULT, T("model.custom.fa.default", "默认")],
+    [_CUSTOM_FA_CUSTOM, T("model.custom.fa.custom", "自选")],
+    [_CUSTOM_FA_OFF, T("model.custom.fa.off", "不使用")],
+  ], _alignerMode(c.aligner));
+  $("#custom-model-path").value = c.model || "";
+  $("#custom-aligner-path").value = (c.aligner && c.aligner !== "off") ? c.aligner : "";
+  _syncCustomAlignerRow();
+  _customStateChip();
+}
+async function _browseGguf(inputEl) {
+  const res = await API.browseFile(inputEl.value.trim(), "gguf");
+  if (!res || !res.ok) return;                       // 用户取消 / 不支持
+  inputEl.value = res.path;
+  _customStateChip();
+}
+["#custom-model-path", "#custom-aligner-path", "#custom-backend"].forEach(id => {
+  const el = $(id); if (!el) return;
+  el.addEventListener("input", _customStateChip);
+  el.addEventListener("change", _customStateChip);
+});
+$("#custom-aligner-mode") && $("#custom-aligner-mode").addEventListener("change", () => {
+  _syncCustomAlignerRow();
+  _customStateChip();
+});
+$("#btn-custom-model-browse") && $("#btn-custom-model-browse").addEventListener("click",
+  () => _browseGguf($("#custom-model-path")));
+$("#btn-custom-aligner-browse") && $("#btn-custom-aligner-browse").addEventListener("click",
+  () => _browseGguf($("#custom-aligner-path")));
+$("#btn-custom-apply") && $("#btn-custom-apply").addEventListener("click", async () => {
+  if (_switchBlocked()) return modelMsg(T("model.busy", "转录进行中，无法切换"), "warn");
+  const btn = $("#btn-custom-apply"); btn.disabled = true;
+  try {
+    const res = await API.setCustomModel(_customForm());
+    if (!res || res.ok === false) {       // 后端校验不过：{ok:false, error}，设置未动
+      modelMsg(T("model.custom.applyFail", "套用失败：") + ((res && res.error) || ""), "warn");
+      return;
+    }
+    // 后端已绝对化路径/补默认值 → 重取面板数据；下拉与核心卡回到「自定义外部 GGUF」
+    _modelOpt = await API.getModelOptions();
+    _curCore = _modelOpt.current.core;
+    _applied = { core: _curCore, model: _modelOpt.current.model };
+    renderCoreCards();
+    populateModels(_curCore, _modelOpt.current.model);
+    renderCustomPanel();
+    renderModelCheck();                   // 「模型未下载」明细依所选模型重算（外部文件就位 → 收起）
+    renderHealth();                       // 自检面板补上/撤下自选模型行
+    modelMsg(res.message || "", "info");
+    updateLoadBtn(res);                   // 身份变了 → 按钮转「下载并加载模型」
+  } catch (err) {
+    modelMsg(T("model.custom.applyFail", "套用失败：") + (err.message || err), "warn");
+  } finally { btn.disabled = false; }
+});
 
 // ── 模型页：引擎卡 + 模型下拉（先选引擎，再选模型）───────────────
 
@@ -278,6 +389,7 @@ function _switchBlocked() { return state.switchBusy || state.REC.on; }
 function _undoSelection() {
   renderCoreCards();
   populateModels(_curCore, _applied.model);
+  renderCustomPanel();
   modelMsg(T("model.busy", "转录进行中，无法切换"), "warn");
 }
 async function applyModel(core, model) {
@@ -285,6 +397,10 @@ async function applyModel(core, model) {
   try {
     const res = await API.setModel(core, model);
     _applied = { core, model };
+    _modelOpt.current = { core, model };          // 面板显隐依「当前所选」判断，先同步
+    if (res && res.custom) _modelOpt.custom = res.custom;
+    renderCustomPanel();
+    renderModelCheck();                   // 换了所选模型 → 「缺哪些文件」随之重算
     if (res && res.message) modelMsg(res.message, "info");
     else modelMsg("", null);
     updateLoadBtn(res);

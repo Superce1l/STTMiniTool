@@ -298,6 +298,30 @@
             <!-- 「模型未下载」的判定依据：程序检查的目录 + 缺哪些文件（详见 js/views/modelView.js renderModelCheck） -->
             <div id="model-check" class="model-check" hidden></div>
 
+            <!-- 自选外部 GGUF（issue #12）：主模型 + 时间轴对齐器随心配，原位加载、不下载。
+                 仅在上方模型下拉选中「自定义外部 GGUF」时显示；逻辑见 js/views/modelView.js renderCustomPanel -->
+            <div id="custom-model-panel" class="custom-panel" hidden>
+              <div class="sec-title" data-i18n="model.custom.title">自选外部 GGUF</div>
+              <div class="custom-grid">
+                <label class="span2"><span class="t" data-i18n="model.custom.main">主模型 GGUF</span>
+                  <div class="with-browse"><input class="input mono" id="custom-model-path" data-i18n-ph="model.custom.mainPh" placeholder="主模型 .gguf 的路径（原位加载，不拷贝）"><button class="btn btn-ghost btn-sm" id="btn-custom-model-browse" data-i18n="common.browse">浏览…</button></div></label>
+                <label><span class="t" data-i18n="model.custom.backend">模型架构（crispasr --backend）</span>
+                  <select class="select" id="custom-backend"></select></label>
+                <label><span class="t" data-i18n="model.custom.aligner">时间轴对齐器</span>
+                  <select class="select" id="custom-aligner-mode"></select></label>
+                <label class="span2" id="custom-aligner-row" hidden><span class="t" data-i18n="model.custom.alignerFile">对齐器 GGUF</span>
+                  <div class="with-browse"><input class="input mono" id="custom-aligner-path" data-i18n-ph="model.custom.alignerPh" placeholder="对齐器 .gguf 的路径"><button class="btn btn-ghost btn-sm" id="btn-custom-aligner-browse" data-i18n="common.browse">浏览…</button></div></label>
+              </div>
+              <div class="banner banner-info">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+                <div data-i18n-html="model.custom.hint">主模型须是 CrispASR 已支持的架构（Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED）或其微调版。微调模型若原生输出繁体等非简体文字，把对齐器设为「不使用」，否则字级时间轴会出乱码。</div>
+              </div>
+              <div class="custom-actions">
+                <button class="btn" id="btn-custom-apply" data-i18n="model.custom.apply">套用自选模型</button>
+                <span class="chip chip-muted" id="custom-model-state"></span>
+              </div>
+            </div>
+
             <div id="model-msg"></div>
 
             <div id="accel-section">

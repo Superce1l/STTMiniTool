@@ -141,6 +141,7 @@ from model_catalog import (_ENGINE_OV, _ENGINE_CASR, _MODEL_CATALOG,
                            _QWEN_CASR_MODELS, _QWEN_CASR_NOTE, _qwen_casr_dl,
                            _COHERE_CASR_MODELS, _COHERE_CASR_NOTE, _cohere2_dl,
                            _FIRERED_CASR_MODELS, _FIRERED_CASR_NOTE, _firered2_dl,
+                           _CUSTOM_CASR_LABEL, _CUSTOM_CASR_MODELS,
                            _COMMON_LANGS)
 
 # ── 长音频 FFmpeg 切片转录（纯函数层拆分为 slicing.py）────────────────
@@ -250,14 +251,136 @@ class WebBackend(TranscribeService):
 
     @staticmethod
     def _crisp_model(s: dict) -> str:
-        """settings → 规范化的 CrispASR 模型键（qwen3 / qwen3-ja / cohere2 / cohere2-nano / firered2）。
+        """settings → 规范化的 CrispASR 模型键（qwen3 / qwen3-ja / cohere2 / cohere2-nano /
+        firered2 / custom）。
 
-        缺省或旧版残留值（如已移除的 "whisper"）一律回 "qwen3"。
+        缺省或旧版残留值（如已移除的 "whisper"）一律回 "qwen3"。custom＝自选外部
+        GGUF（issue #12），文件与对齐器路径另见 _custom_model_info。
         """
         cm = s.get("crisp_model", "qwen3")
         known = (cm in _QWEN_CASR_MODELS or cm in _COHERE_CASR_MODELS
-                 or cm in _FIRERED_CASR_MODELS)
+                 or cm in _FIRERED_CASR_MODELS or cm in _CUSTOM_CASR_MODELS)
         return cm if known else "qwen3"
+
+    # ── 自选外部 GGUF（issue #12）：主模型 + 对齐器随心配 ─────────────────
+    #   settings 三键：
+    #     crisp_custom_model    主模型 GGUF 的绝对路径（原位加载，不下载、不拷贝）
+    #     crisp_custom_backend  "auto"（按文件名推断）或 CrispASR 的 --backend 名
+    #     crisp_custom_aligner  ""＝默认对齐器（自动下载的 qwen3 ForcedAligner）；
+    #                           "off"＝不挂对齐器；其余＝自选对齐器 GGUF 路径
+    _CUSTOM_FA_OFF = "off"
+
+    @staticmethod
+    def _custom_model_path(s: dict) -> str:
+        return str(s.get("crisp_custom_model", "") or "").strip()
+
+    @staticmethod
+    def _custom_aligner(s: dict) -> str:
+        """''＝默认对齐器；'off'＝不挂对齐器；其余＝自选对齐器 GGUF 路径。"""
+        return str(s.get("crisp_custom_aligner", "") or "").strip()
+
+    @staticmethod
+    def _custom_backend(s: dict) -> str:
+        b = str(s.get("crisp_custom_backend", "") or "").strip()
+        return b or "auto"
+
+    @classmethod
+    def _custom_effective_backend(cls, s: dict) -> str | None:
+        """自选模型实际会用的 --backend；auto 且文件名推断不出 → None（加载时报错）。"""
+        from crisp_engine import _infer_backend
+        be = cls._custom_backend(s)
+        if be != "auto":
+            return be
+        try:
+            return _infer_backend(cls._custom_model_path(s))
+        except ValueError:
+            return None
+
+    def _custom_model_info(self, s: dict | None = None) -> dict:
+        """模型页「自选外部 GGUF」面板的数据：三项设置 + 文件是否在。"""
+        s = s if s is not None else self._settings_raw()
+        from crisp_engine import CUSTOM_BACKENDS
+        mp, al, be = self._custom_model_path(s), self._custom_aligner(s), self._custom_backend(s)
+        return {
+            "label": _CUSTOM_CASR_LABEL,
+            "model": mp,
+            "backend": be,
+            "aligner": al,
+            "backends": list(CUSTOM_BACKENDS),
+            "modelPresent": bool(mp) and Path(mp).is_file(),
+            "alignerPresent": al in ("", self._CUSTOM_FA_OFF) or Path(al).is_file(),
+        }
+
+    def set_custom_model(self, model: str = "", backend: str = "auto",
+                         aligner: str = "") -> dict:
+        """模型页「自选外部 GGUF」面板「套用」→ 写入三项设置并选定该目录项。
+
+        校验不过（文件不存在／架构不认识／auto 推断不出架构）回 {"ok": False,
+        "error"}，settings 不动。路径落盘前绝对化；对齐器 ""＝默认、"off"＝不挂。
+        """
+        from crisp_engine import CUSTOM_BACKENDS, _infer_backend
+        mp = str(model or "").strip()
+        be = str(backend or "auto").strip() or "auto"
+        al = str(aligner or "").strip()
+        if not mp:
+            return {"ok": False, "error": "请先选择主模型 GGUF 文件。"}
+        if not Path(mp).is_file():
+            return {"ok": False, "error": f"找不到主模型文件：{mp}"}
+        if be != "auto" and be not in CUSTOM_BACKENDS:
+            return {"ok": False,
+                    "error": f"不支持的模型架构：{be}"
+                             f"（可选：auto、{'、'.join(CUSTOM_BACKENDS)}）"}
+        if be == "auto":
+            try:
+                be_eff = _infer_backend(mp)
+            except ValueError as e:
+                return {"ok": False,
+                        "error": f"{e}。请在「模型架构」里手动指定。"}
+        else:
+            be_eff = be
+        if al and al != self._CUSTOM_FA_OFF and not Path(al).is_file():
+            return {"ok": False, "error": f"找不到对齐器文件：{al}"}
+        if al == self._CUSTOM_FA_OFF and be_eff == "firered-asr":
+            return {"ok": False,
+                    "error": "FireRedASR2-AED 的字级时间轴只能来自对齐器，"
+                             "对齐器不能设为「不使用」。"}
+        mp = str(Path(mp).resolve())
+        if al and al != self._CUSTOM_FA_OFF:
+            al = str(Path(al).resolve())
+        cur = self.settings.update({"backend": "crispasr", "crisp_model": "custom",
+                                    "crisp_custom_model": mp,
+                                    "crisp_custom_backend": be,
+                                    "crisp_custom_aligner": al})
+        info = self._custom_model_info(cur)
+        identity_changed = (self._identity_for("crispasr", cur)
+                            != getattr(self, "_active_identity", None))
+        busy = self._loading or self._transcribing
+        arch = self._backend_label("crispasr", "crispasr")
+        name = Path(mp).name
+        if al == self._CUSTOM_FA_OFF:
+            fa_txt = "对齐器：不使用"
+        elif al:
+            fa_txt = f"对齐器：{Path(al).name}"
+        else:
+            fa_txt = "对齐器：默认（qwen3 ForcedAligner）"
+        if identity_changed:
+            msg = (f"已选定自选模型「{name}」（{be_eff}，{fa_txt}）。"
+                   if not busy else
+                   f"已记住自选模型「{name}」（{be_eff}，{fa_txt}）。当前有任务进行中，"
+                   "完成后可点「下载并加载模型」热切换。")
+            if not busy:
+                msg += "点「下载并加载模型」即可热切换（不需重启）。"
+        else:
+            msg = f"自选模型「{name}」已是目前使用的模型。"
+        self._emit_status()
+        return {
+            "ok": True, "core": _ENGINE_CASR, "model": _CUSTOM_CASR_LABEL,
+            "backend": "crispasr", "arch": arch, "restartRequired": False,
+            "canLoadNow": not busy,
+            "identityChanged": identity_changed,
+            "custom": info,
+            "message": msg,
+        }
 
     # ── 事件推送 ────────────────────────────────────────────
     def _emit(self, event: str, payload: dict):
@@ -629,13 +752,17 @@ class WebBackend(TranscribeService):
         s = self._settings_raw()
         crispasr_dir = self._crispasr_dir()
         model_dir = self._model_dir()      # 用户模型一律放模型目录（含 FA 对齐器）
-        crisp_model = self._crisp_model(s)   # qwen3 / qwen3-ja / cohere2 / cohere2-nano / firered2
-        is_firered = crisp_model in _FIRERED_CASR_MODELS
+        crisp_model = self._crisp_model(s)   # qwen3 / qwen3-ja / cohere2 / cohere2-nano / firered2 / custom
+        is_custom = crisp_model in _CUSTOM_CASR_MODELS
         # FireRedASR2 的字级时间轴只能来自对齐器（后端原生不输出 token 时间戳，
         # 0.8.58 实测 t0=-1），故对该系模型强制启用 FA；其余模型依设置。
+        # 自选外部 GGUF 若架构是 firered-asr，同样按 FireRed 路径处理（标点模型必配）。
+        is_firered = (crisp_model in _FIRERED_CASR_MODELS
+                      or (is_custom and self._custom_effective_backend(s) == "firered-asr"))
         fa_enabled = bool(s.get("crisp_fa", True)) or is_firered
         fa_quant = s.get("crisp_fa_quant", "q5")
         variant = self._crisp_variant()                  # 加速版本（vulkan/cuda…）
+        custom_backend = "auto"                           # 仅自选外部 GGUF 使用
 
         # crispasr.exe 核心（即推理加速器，依 variant 对应 Vulkan/CUDA/CPU build）
         # 一律需要。带 variant 检查 → 版本升级或使用者改选加速版本时都会判定为
@@ -648,7 +775,22 @@ class WebBackend(TranscribeService):
             self._fetch(f"CrispASR 加速器（{variant}）", download_crispasr_core, crispasr_dir,
                         progress_cb=self._dl_progress, variant=variant)
 
-        if crisp_model in _QWEN_CASR_MODELS:
+        if is_custom:
+            # 自选外部 GGUF（issue #12）：主模型原位加载——不下载、不拷贝、不改名；
+            # 架构由设置指定（auto＝按文件名推断，交给引擎）。
+            mp = self._custom_model_path(s)
+            if not mp:
+                raise FileNotFoundError(
+                    "自选外部 GGUF：尚未选择主模型文件。请回模型页在「自选外部 GGUF」"
+                    "面板指定主模型并套用。")
+            if not Path(mp).is_file():
+                raise FileNotFoundError(f"自选外部 GGUF：找不到主模型文件：{mp}")
+            model_path = Path(mp)
+            gguf_label = f"自选外部 GGUF（{model_path.name}）"
+            custom_backend = self._custom_backend(s)
+            self._st(f"自选外部 GGUF：{model_path.name}"
+                     f"（{'架构 ' + custom_backend if custom_backend != 'auto' else '架构按文件名推断'}）")
+        elif crisp_model in _QWEN_CASR_MODELS:
             # Qwen3-ASR GGUF（与 OV 模型同置 ov_models/；crisp_engine 依文件名含 "1.7b"
             # 自动推断 --backend qwen3-1.7b）。标准版与日语动漫版共享此路径，仅来源/
             # 文件名不同（由 _qwen_casr_dl 分派）。Q4/Q8 两量化，缺文件自动下载（cstr repo）。
@@ -671,18 +813,35 @@ class WebBackend(TranscribeService):
             qquant = s.get("crisp_firered_quant", "q4")
             gguf_label = (f"FireRedASR2-AED{_FIRERED_CASR_NOTE.get(crisp_model, '')} "
                           f"{qquant.upper()} GGUF")
-        model_path = model_dir / fname_fn(qquant)
-        if not check_fn(model_dir, qquant):
-            self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
-            self._st(f"下载 {gguf_label}…")
-            self._fetch(gguf_label, download_fn, model_dir, qquant,
-                        progress_cb=self._dl_progress)
+        if not is_custom:
+            # 目录模型：模型目录下按量化档定文件名，缺则下载。自选外部 GGUF 不走这里
+            # （文件已在上面的 is_custom 分支原位取用，不下载、不改名）。
+            model_path = model_dir / fname_fn(qquant)
+            if not check_fn(model_dir, qquant):
+                self._log_missing(gguf_label, model_dir, [fname_fn(qquant)])
+                self._st(f"下载 {gguf_label}…")
+                self._fetch(gguf_label, download_fn, model_dir, qquant,
+                            progress_cb=self._dl_progress)
+        # ── 时间轴对齐器 ────────────────────────────────────────────────
+        #   fa_mode：None＝目录模型的自动行为；"on"/"off"＝自选外部 GGUF 的显式选择
+        #   （自选了对齐器文件 → on 并直接用它；设为不使用 → off；留空 → 默认对齐器，
+        #   走下面与目录模型相同的「先找、缺则下载」）。
         aligner_path = None
-        if fa_enabled:
+        fa_mode = None
+        if is_custom:
+            al = self._custom_aligner(s)
+            if al == self._CUSTOM_FA_OFF:
+                fa_mode = "off"
+            elif al:
+                if not Path(al).is_file():
+                    raise FileNotFoundError(f"自选的时间轴对齐器文件不存在：{al}")
+                aligner_path = Path(al)
+                fa_mode = "on"
+        if fa_mode != "off" and (fa_enabled or fa_mode == "on"):
             # 对齐器 GGUF 与其它模型同置模型目录：crispasr/ 核心目录在换加速版本／
             # 升版时会先清 exe/dll，模型档放那里容易被误删（issue #7）。
             # 旧版已下载到 crispasr/ 的档仍照用，不逼使用者重下 643 MB。
-            aligner_path = find_aligner_gguf(model_dir, fa_quant, crispasr_dir)
+            aligner_path = aligner_path or find_aligner_gguf(model_dir, fa_quant, crispasr_dir)
             if aligner_path is None:
                 try:
                     self._st("下载时间轴对齐器…")
@@ -718,9 +877,10 @@ class WebBackend(TranscribeService):
         eng = CrispAsrEngine()
         eng.load(model_path=model_path, crispasr_dir=crispasr_dir,
                  device_id=self._vk_device_id(s), cb=self._st, aligner_path=aligner_path,
+                 backend=(None if custom_backend == "auto" else custom_backend),
                  gpu_backend=crispasr_gpu_backend(variant),
                  cpu_threads=int(s.get("cpu_threads", 0) or 0),
-                 punc_path=punc_path)
+                 punc_path=punc_path, fa_mode=fa_mode)
         self.engine = eng
 
     # ── 状态 ────────────────────────────────────────────────
@@ -813,9 +973,14 @@ class WebBackend(TranscribeService):
 
     @staticmethod
     def _crisp_model_present(s: dict, model_dir: Path) -> bool:
-        """CrispASR 核心已就绪的前提下，所选 Qwen／Cohere／FireRedASR2 GGUF 是否在模型目录。"""
+        """CrispASR 核心已就绪的前提下，所选 Qwen／Cohere／FireRedASR2／自选 GGUF 是否就位。"""
         from downloader import (quick_check_cohere2_gguf, quick_check_firered_asr2_gguf)
         cm = WebBackend._crisp_model(s)
+        if cm in _CUSTOM_CASR_MODELS:
+            # 自选外部 GGUF：主模型文件与（若自选了）对齐器文件都在才算就位
+            mp, al = WebBackend._custom_model_path(s), WebBackend._custom_aligner(s)
+            return (bool(mp) and Path(mp).is_file()
+                    and (al in ("", WebBackend._CUSTOM_FA_OFF) or Path(al).is_file()))
         if cm in _QWEN_CASR_MODELS:
             _, check_fn, _ = _qwen_casr_dl(cm)
             return check_fn(model_dir, s.get("crisp_qwen_quant", "q8"))
@@ -857,6 +1022,16 @@ class WebBackend(TranscribeService):
         if not quick_check_crispasr(cd):        # 与 selected_model_present 同口径：不带 variant
             detail["coreIssue"] = crispasr_core_issue(cd)
         cm = self._crisp_model(s)
+        if cm in _CUSTOM_CASR_MODELS:
+            # 自选外部 GGUF：外部文件缺了不能自动下载（红灯），如实列出缺的是哪个
+            mp, al = self._custom_model_path(s), self._custom_aligner(s)
+            if not mp:
+                detail["missing"] = ["（尚未选择主模型 GGUF）"]
+            elif not Path(mp).is_file():
+                detail["missing"] = [mp]
+            if al not in ("", self._CUSTOM_FA_OFF) and not Path(al).is_file():
+                detail["missing"].append(al)
+            return detail
         if cm in _QWEN_CASR_MODELS:
             quant = s.get("crisp_qwen_quant", "q8")
             miss = (missing_files_qwen3_asr_ja_gguf(model_dir, quant)
@@ -878,6 +1053,8 @@ class WebBackend(TranscribeService):
                                     quick_check_qwen3_asr_gguf, quick_check_qwen3_asr_ja_gguf,
                                     quick_check_cohere2_gguf, quick_check_firered_asr2_gguf)
             model_dir = self._model_dir()
+            if self._custom_model_info()["modelPresent"]:
+                return True                 # 自选外部 GGUF 已指定且文件在
             if quick_check(model_dir) or quick_check_1p7b(model_dir):
                 return True
             for q in ("q4", "q8", "f16"):
@@ -1085,8 +1262,19 @@ class WebBackend(TranscribeService):
         except Exception as e:
             return {"ok": False, "path": "", "error": str(e)}
 
-    def browse_file(self, start: str = "", title: str = "选择文件") -> dict:
-        """弹出原生「选择文件」对话框（用于 FFmpeg 可执行文件路径）。
+    # 原生「选择文件」对话框的文件类型过滤：exe（FFmpeg 路径用）／gguf（自选外部模型）
+    _FILETYPES = {
+        "exe":  [("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        "gguf": [("GGUF 模型", "*.gguf"), ("所有文件", "*.*")],
+    }
+
+    @classmethod
+    def _filetypes(cls, kind: str) -> list[tuple[str, str]]:
+        return list(cls._FILETYPES.get(str(kind or "").lower(), cls._FILETYPES["exe"]))
+
+    def browse_file(self, start: str = "", title: str = "选择文件",
+                    kind: str = "exe") -> dict:
+        """弹出原生「选择文件」对话框（FFmpeg 可执行文件路径；自选外部 GGUF 用 kind="gguf"）。
 
         返回 {"ok": bool, "path": str}；用户取消 → ok=False。
         """
@@ -1101,7 +1289,7 @@ class WebBackend(TranscribeService):
                 path = filedialog.askopenfilename(
                     title=title, initialdir=str(initial.parent) if initial else "",
                     initialfile=initial.name if initial else "",
-                    filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
+                    filetypes=self._filetypes(kind),
                     parent=root)
             finally:
                 root.destroy()
@@ -1236,6 +1424,11 @@ class WebBackend(TranscribeService):
             return ("openvino", s.get("cpu_model_size", "0.6B"))
         if backend == "crispasr":
             cm = self._crisp_model(s)
+            if cm in _CUSTOM_CASR_MODELS:
+                # 自选外部 GGUF：主模型文件、架构、对齐器选择都算身份——换文件即换模型
+                return ("crispasr", "custom", self._custom_model_path(s).lower(),
+                        self._custom_backend(s), self._custom_aligner(s).lower(),
+                        self._crisp_variant())
             if cm in _COHERE_CASR_MODELS:
                 extra = s.get("crisp_cohere_quant", "q8")   # Cohere 量化也纳入识别
             elif cm in _FIRERED_CASR_MODELS:
@@ -1252,6 +1445,8 @@ class WebBackend(TranscribeService):
         be = s.get("backend", "openvino")
         if be == "crispasr":
             cm = self._crisp_model(s)
+            if cm in _CUSTOM_CASR_MODELS:
+                return (_ENGINE_CASR, _CUSTOM_CASR_LABEL)
             if cm == "qwen3-ja":
                 qq = s.get("crisp_qwen_quant", "q8")
                 return (_ENGINE_CASR, _QWEN_JA_CASR_QUANT_LABEL.get(qq, _QWEN_JA_CASR_QUANT_LABEL["q8"]))
@@ -1341,6 +1536,8 @@ class WebBackend(TranscribeService):
             "cores": [{"label": c, "models": by_core[c]} for c in order],
             "current": {"core": cur_core, "model": cur_model},
             "activeArch": self._backend_label(active, "") if active else "",
+            # 自选外部 GGUF（issue #12）面板数据：三项设置 + 文件是否在 + 可选架构
+            "custom": self._custom_model_info(),
         }
 
     def set_model(self, core_label: str, model_label: str) -> dict:
@@ -1371,6 +1568,12 @@ class WebBackend(TranscribeService):
         else:
             msg = f"「{core_label} · {model_label}」已是目前使用的模型。"
         note = self._note_for(model_label)
+        extra = {}
+        if patch.get("crisp_model") in _CUSTOM_CASR_MODELS:
+            # 自选外部 GGUF：面板数据一并回传；还没选主模型时引导去面板选文件
+            extra["custom"] = self._custom_model_info(cur)
+            if not extra["custom"]["model"]:
+                msg = "已选定「自定义外部 GGUF」。请在下方面板选择主模型文件并点「套用」。"
         if note:                          # 模型提示 → 一并提醒
             msg += "\n" + note
         self._emit_status()
@@ -1381,6 +1584,7 @@ class WebBackend(TranscribeService):
             "identityChanged": identity_changed,
             "note": note,
             "message": msg,
+            **extra,
         }
 
     def request_load(self, allow_unverified_once: bool = False) -> dict:
@@ -1646,6 +1850,19 @@ class WebBackend(TranscribeService):
                      f"{', '.join(missing_files_aligner_gguf(model_dir, fa_quant))}）"),
             ],
         }
+        # 自选外部 GGUF（issue #12）：指定了主模型才列这一项；外部文件缺了不会自动
+        # 下载 → 红（downloadable=False），明细直接给缺失的文件路径。
+        cinfo = self._custom_model_info(s)
+        if cinfo["model"]:
+            crisp["items"].append(
+                item("custom", f"自选外部 GGUF（{Path(cinfo['model']).name}）",
+                     cinfo["modelPresent"], "文件就位",
+                     f"找不到文件：{cinfo['model']}", downloadable=False))
+            if cinfo["aligner"] not in ("", self._CUSTOM_FA_OFF):
+                crisp["items"].append(
+                    item("custom_fa", "自选时间轴对齐器 GGUF", cinfo["alignerPresent"],
+                         "文件就位", f"找不到文件：{cinfo['aligner']}",
+                         downloadable=False))
 
         shared = [
             item("ffmpeg", "FFmpeg（视频抽音轨用）", bool(ff),

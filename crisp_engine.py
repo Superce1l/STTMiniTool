@@ -25,6 +25,7 @@ crisp_engine.py — CrispASR (ggml / Vulkan) 推理后端
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
@@ -212,6 +213,9 @@ def _find_aligner_gguf(*dirs: Path) -> Path | None:
 # 与 FireRedASR2-AED。OpenAI Whisper 系列（whisper 架构，省略 --backend 时的默认主路径）
 # 已不再支持。
 _SUPPORTED_BACKENDS = frozenset({"qwen3", "qwen3-1.7b", "cohere_v2", "firered-asr"})
+# 自选外部 GGUF（issue #12）可在界面里手选的架构清单（有序；"auto"＝按文件名推断，
+# 由 webview_backend 另行处理，不在此表内）。
+CUSTOM_BACKENDS = ("qwen3-1.7b", "qwen3", "cohere_v2", "firered-asr")
 
 
 def _infer_backend(model_path: Path | str) -> str:
@@ -223,7 +227,8 @@ def _infer_backend(model_path: Path | str) -> str:
     0.8.57+）；FireRedASR2-AED GGUF 文件名含 'firered-asr' → 走 firered-asr 后端
     （需核心 0.8.58+）。FireRedASR2-LLM（8B）CrispASR 没有实现，与其它无法
     识别的文件一样抛 ValueError：不让它落到 crispasr 默认的 whisper 主路径，
-    也不会默默产生垃圾输出。
+    也不会默默产生垃圾输出。自选外部 GGUF 文件名不规范时，调用端应让使用者
+    显式指定 backend（load(backend=…)），不要依赖这里的推断。
     """
     name = Path(model_path).name.lower()
     if "firered" in name and "punc" not in name:
@@ -237,8 +242,9 @@ def _infer_backend(model_path: Path | str) -> str:
     if "cohere" in name:
         return "cohere_v2"
     raise ValueError(
-        f"无法识别的 CrispASR 模型文件：{Path(model_path).name}"
-        "（仅支持 Qwen3-ASR GGUF、Cohere Transcribe 2 GGUF 与 FireRedASR2-AED GGUF）")
+        f"无法按文件名推断模型架构（--backend）：{Path(model_path).name}"
+        "（仅支持 Qwen3-ASR GGUF、Cohere Transcribe 2 GGUF 与 FireRedASR2-AED GGUF；"
+        "自选外部 GGUF 请显式指定架构）")
 
 # 调用端传入的 language（如 "Chinese" / "自动检测"）→ crispasr `-l` 语言代码
 _LANG_MAP = {
@@ -392,7 +398,8 @@ def _fa_incompatible(model_path) -> bool:
 # crispasr.exe 打开文件不走 Windows 的 UTF-16 API：命令行里任何含非 ASCII 字符的
 # 路径（音频、模型、输出目录、程序自身）到了它那边都对不上盘上的文件。能纯 ASCII
 # 表示的原样传；不能的换 8.3 短名（卷上开了才有）；短名也不行的，音频复制进纯
-# ASCII 的临时目录，模型等大文件无解、照原样传让它自己报错。
+# ASCII 的临时目录，exe／模型等大文件改走纯 ASCII 别名（目录联接／硬链接，见
+# _ascii_alias）；别名也建不出（跨卷且文件名含非 ASCII）才照原样传让它自己报错。
 _SAFE_SUFFIX_RE = re.compile(r"\.[0-9A-Za-z]{1,8}")
 
 
@@ -435,9 +442,106 @@ def _ascii_path(p) -> str | None:
     return short if short and _is_ascii(short) else None
 
 
+# ── 非 ASCII 路径的第二道防线：纯 ASCII 别名 ─────────────────────────
+#   8.3 短名取不到时（卷上关了 8.3 名、或中文系统上中文目录的短名仍是中文），
+#   自选的外部模型几乎必然落在含中文的目录里（D:\模型\…）。给目标建一个纯
+#   ASCII 的别名：文件名本身是 ASCII → 指向其所在目录的目录联接（junction，
+#   免管理员权限、跨卷可用）；文件名也含非 ASCII → 同卷硬链接并换成 ASCII 名
+#   （零拷贝）。别名集中放在纯 ASCII 临时目录的 stt_alias/ 下，进程退出时逐个
+#   删链接本身（os.rmdir 对联接只删链接，不碰目标）。
+_ALIAS_LINKS: list[str] = []          # 本进程建过的别名（链接路径），退出时清理
+_ALIAS_HOOKED = False
+
+
+def _cleanup_aliases() -> None:
+    for link in list(_ALIAS_LINKS):
+        try:
+            os.rmdir(link)          # 目录联接：只删链接本身
+        except OSError:
+            try:
+                os.unlink(link)     # 硬链接
+            except OSError:
+                pass
+    _ALIAS_LINKS.clear()
+
+
+def _alias_dir() -> Path | None:
+    """纯 ASCII 的别名目录（纯 ASCII 临时目录下的 stt_alias/）；建不出 → None。"""
+    base = ascii_tmpdir()
+    if base is None:
+        return None
+    d = Path(base) / "stt_alias"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    global _ALIAS_HOOKED
+    if not _ALIAS_HOOKED:
+        _ALIAS_HOOKED = True
+        atexit.register(_cleanup_aliases)
+    return d
+
+
+def _ascii_alias(p) -> str | None:
+    """非 ASCII 路径的纯 ASCII 别名；路径本身是 ASCII 或建不出别名 → None。
+
+    同一目标路径复用同一别名（键＝规范化后的目标路径），多次调用不会越建越多。
+    别名指向的目标被移走后别名会失效：调用端拿到的是 crispasr 自己的「找不到
+    文件」报错，与不给别名时一致。
+    """
+    s = str(p)
+    if sys.platform != "win32" or _is_ascii(s):
+        return None
+    try:
+        target = Path(p).resolve(strict=True)
+    except OSError:
+        return None
+    d = _alias_dir()
+    if d is None:
+        return None
+    key = uuid.uuid5(uuid.NAMESPACE_OID, str(target).lower()).hex[:12]
+
+    def _drop_stale(link: Path) -> None:
+        # 上次进程留下的坏链接（目标目录已删）：只摘链接，再重建
+        try:
+            if os.path.lexists(link):
+                os.rmdir(link)
+        except OSError:
+            pass
+
+    if _is_ascii(target.name):
+        link = d / f"j_{key}"
+        created = False
+        try:
+            if not link.exists():
+                import _winapi
+                _drop_stale(link)
+                _winapi.CreateJunction(str(target.parent), str(link))
+                created = True
+        except (ImportError, OSError):
+            link = None
+        if link is not None:
+            if created:
+                _ALIAS_LINKS.append(str(link))
+            return str(link / target.name)
+    # 文件名本身含非 ASCII → 只能硬链接（同卷），换成 ASCII 名
+    suffix = target.suffix if _SAFE_SUFFIX_RE.fullmatch(target.suffix) else ""
+    link = d / f"h_{key}{suffix}"
+    try:
+        if not link.exists():
+            os.link(target, link)
+            _ALIAS_LINKS.append(str(link))
+    except OSError:
+        return None
+    return str(link)
+
+
 def _cli(p) -> str:
-    """命令行里的文件路径参数：尽量给纯 ASCII 写法，不行再给原样。"""
-    return _ascii_path(p) or str(p)
+    """命令行里的文件路径参数：纯 ASCII 原样 → 8.3 短名 → ASCII 别名 → 原样。"""
+    s = _ascii_path(p)
+    if s is not None:
+        return s
+    return _ascii_alias(p) or str(p)
 
 
 _ASCII_TMP_CACHE: list = []          # []=未探测；[str] 可用；[None] 找不到
@@ -747,6 +851,7 @@ class CrispAsrEngine:
         self._fa           = False
         self._fa_bin       = None   # FA gguf 路径（真值＝就绪）
         self._aligner_path = None   # Path: qwen3-forced-aligner-*.gguf
+        self._fa_mode      = None   # 自选外部 GGUF 的对齐器三态覆写：None / "on" / "off"
         self._punc_path    = None   # Path: fireredpunc-*.gguf（仅 FireRedASR2 路径使用）
         self._firered_rtf  = None   # float: firered-asr 上次实测耗时比（秒／秒音频）
         # 执行状态
@@ -768,10 +873,13 @@ class CrispAsrEngine:
     def load(self, model_path: Path, crispasr_dir: Path = None,
              device_id: int = 0, cb=None, aligner_path: Path = None,
              backend: str | None = None, gpu_backend: str | None = "vulkan",
-             cpu_threads: int = 0, punc_path: Path = None):
+             cpu_threads: int = 0, punc_path: Path = None,
+             fa_mode: str | None = None):
         """验证 crispasr.exe 与模型存在即可（子程序模式无常驻加载）。
 
         model_path：Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED 的 GGUF 路径（必填）。
+        自选外部 GGUF（issue #12）同样从这里进：路径随意、文件名不限，只要
+        backend 指定正确（或文件名能被推断）。
 
         aligner_path：qwen3 ForcedAligner GGUF；None 时自动在模型目录（ov_models）
         与 crispasr_dir 内查找（模型目录优先）。
@@ -793,10 +901,20 @@ class CrispAsrEngine:
 
         punc_path：FireRedPunc GGUF（仅 FireRedASR2 路径使用；None 时自动在模型
         目录与 crispasr_dir 内查找，仍找不到则 `--punc-model none`——不出标点）。
+
+        fa_mode：对齐器开关的三态覆写（自选外部 GGUF 用）。None＝沿用自动行为
+        （依文件名挡掉与对齐器不兼容的模型、找到对齐器就开）；"on"＝强制挂
+        aligner_path，忽略文件名判断（自选了与该模型配套的对齐器时用；aligner_path
+        缺失直接报错）；"off"＝不挂对齐器、用后端自带时间轴（微调模型原生输出
+        繁体等非简体文字时用；firered-asr 后端的字级时间轴只能靠对齐器，off 报错）。
         """
         def _s(msg):
             if cb:
                 cb(msg)
+
+        if fa_mode not in (None, "on", "off"):
+            raise ValueError(f"不支持的 fa_mode：{fa_mode}（可选 auto / on / off）")
+        self._fa_mode = fa_mode
 
         crispasr_dir = Path(crispasr_dir) if crispasr_dir else _DEFAULT_CRISPASR_DIR
         _s("查找 CrispASR 可执行文件…")
@@ -837,10 +955,18 @@ class CrispAsrEngine:
         # ── 检测 FA 对齐器 GGUF（有则默认启用）──────────────────────────
         #   先判断这颗模型能不能用对齐器（见 _FA_INCOMPATIBLE 的说明）；不能用
         #   就整条 FA 关掉，避免对齐器吐出私用区乱码并把时间轴对歪。
-        self._fa_blocked = _fa_incompatible(model_path)
-        if self._fa_blocked:
+        #   fa_mode 是自选外部 GGUF 的显式覆写（issue #12）：on＝无视文件名判断
+        #   强制挂指定对齐器；off＝明确不挂。
+        if fa_mode == "off" and self._backend == "firered-asr":
+            raise FileNotFoundError(
+                "FireRedASR2-AED 的字级时间轴只能来自对齐器，对齐器不能设为「不使用」。")
+        self._fa_blocked = (_fa_incompatible(model_path) if fa_mode is None
+                            else fa_mode == "off")
+        if fa_mode is None and self._fa_blocked:
             _s("此模型原生输出繁体，与 CTC 对齐器不兼容 → 禁用字级对齐，"
                "改用后端自带时间轴")
+        if fa_mode == "on" and aligner_path and not Path(aligner_path).exists():
+            raise FileNotFoundError(f"找不到指定的时间轴对齐器 GGUF：{aligner_path}")
         ap = (Path(aligner_path) if aligner_path
               else _find_aligner_gguf(_DEFAULT_OV_MODEL_DIR, crispasr_dir))
         if ap and ap.exists() and not self._fa_blocked:

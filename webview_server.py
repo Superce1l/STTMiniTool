@@ -574,6 +574,11 @@ class WebViewServer:
                         body = self._read_json_body()
                         return self._json(server.backend.set_model(
                             body.get("core"), body.get("model")))
+                    if path == "/api/custom-model":   # 自选外部 GGUF（issue #12）：主模型/架构/对齐器
+                        body = self._read_json_body()
+                        return self._json(server.backend.set_custom_model(
+                            str(body.get("model", "")), str(body.get("backend", "auto") or "auto"),
+                            str(body.get("aligner", "") or "")))
                     if path == "/api/accel":         # 选定加速版本（下次加载时下载）
                         return self._json(server.backend.set_accel(
                             self._read_json_body().get("variant")))
@@ -587,10 +592,11 @@ class WebViewServer:
                         body = self._read_json_body()
                         return self._json(server.backend.browse_folder(
                             body.get("start", ""), body.get("title", "选择文件夹")))
-                    if path == "/api/browse-file":    # 原生「选择文件」对话框
+                    if path == "/api/browse-file":    # 原生「选择文件」对话框（kind：exe / gguf）
                         body = self._read_json_body()
                         return self._json(server.backend.browse_file(
-                            body.get("start", ""), body.get("title", "选择文件")))
+                            body.get("start", ""), body.get("title", "选择文件"),
+                            str(body.get("kind", "exe") or "exe")))
                     if path == "/api/transcribe":
                         return self._transcribe()
                     if path == "/api/cancel":

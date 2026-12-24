@@ -140,10 +140,19 @@
       if (MODE === "web") { try { return await apiPost("/api/browse-folder", { start }, { timeoutMs: 0 }); } catch {} }
       return { ok: false, path: "" };
     },
-    // 原生「选择文件」对话框（FFmpeg 可执行文件等）；同上不设超时
-    async browseFile(start) {
-      if (MODE === "web") { try { return await apiPost("/api/browse-file", { start }, { timeoutMs: 0 }); } catch {} }
+    // 原生「选择文件」对话框（FFmpeg 可执行文件等；自选外部 GGUF 传 kind="gguf"）；同上不设超时
+    async browseFile(start, kind) {
+      if (MODE === "web") { try { return await apiPost("/api/browse-file", { start, kind: kind || "exe" }, { timeoutMs: 0 }); } catch {} }
       return { ok: false, path: "" };
+    },
+    // 自选外部 GGUF（issue #12）：{model, backend, aligner} → 写设置并选定该目录项
+    // 校验不过时后端回 {ok:false, error}（HTTP 200），调用端据 ok 分支显示
+    async setCustomModel(cfg) {
+      if (MODE === "web") return apiPost("/api/custom-model", cfg || {});
+      MOCK.modelOptions.current = { core: "CrispASR", model: "自定义外部 GGUF (CRISPASR)" };
+      return { ok: true, core: "CrispASR", model: "自定义外部 GGUF (CRISPASR)",
+               canLoadNow: true, identityChanged: true,
+               message: "（展示模式）已记住自选模型，点「下载并加载模型」开始" };
     },
 
     // opts: {file, language, diarize, nSpeakers, align, hint}

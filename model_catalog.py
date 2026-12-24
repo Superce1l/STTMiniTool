@@ -17,6 +17,10 @@ from __future__ import annotations
 #   每个 entry：(引擎标签, 模型标签, backend, settings patch)
 _ENGINE_OV  = "OpenVINO"
 _ENGINE_CASR = "CrispASR"
+# 自选外部 GGUF（issue #12）的目录项标签：主模型与时间轴对齐器都由使用者指定本地
+# 文件，模型作者不必等目录收录即可测试新微调／新量化档。三项路径／架构存在
+# settings 的 crisp_custom_model / crisp_custom_backend / crisp_custom_aligner。
+_CUSTOM_CASR_LABEL = "自定义外部 GGUF (CRISPASR)"
 _MODEL_CATALOG = [
     (_ENGINE_OV, "Qwen3-ASR-0.6B",      "openvino", {"cpu_model_size": "0.6B"}),
     (_ENGINE_OV, "Qwen3-ASR-1.7B INT8", "openvino", {"cpu_model_size": "1.7B"}),
@@ -41,6 +45,11 @@ _MODEL_CATALOG = [
     (_ENGINE_CASR, "FireRedASR2-AED Q4 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "q4"}),
     (_ENGINE_CASR, "FireRedASR2-AED Q8 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "q8"}),
     (_ENGINE_CASR, "FireRedASR2-AED F16 (CRISPASR)", "crispasr", {"crisp_model": "firered2", "crisp_firered_quant": "f16"}),
+    # 自选外部 GGUF（issue #12）：主模型原位加载（不下载、不拷贝），架构须是
+    # CrispASR 已支持的几种（Qwen3-ASR / Cohere Transcribe 2 / FireRedASR2-AED）或
+    # 其微调版——--backend 在模型页「自选外部 GGUF」面板指定，缺省按文件名推断；
+    # 对齐器可选默认（自动下载的 qwen3 ForcedAligner）、自选 GGUF 或不挂。
+    (_ENGINE_CASR, _CUSTOM_CASR_LABEL, "crispasr", {"crisp_model": "custom"}),
 ]
 _QWEN_CASR_QUANT_LABEL = {"q4": "Qwen3-ASR-1.7B Q4 (CRISPASR)",
                           "q8": "Qwen3-ASR-1.7B Q8 (CRISPASR)",
@@ -84,8 +93,15 @@ _FIRERED_MODEL_NOTES = {
     "FireRedASR2-AED F16 (CRISPASR)": "1.1B：同上，全精度参考档，2.3 GB；"
                                        "需 CrispASR 0.8.58+（加载时自动升级核心）。",
 }
-# 模型标签 → 提醒文字（Cohere + FireRedASR2 提示）
-_MODEL_NOTES = {**_COHERE_MODEL_NOTES, **_FIRERED_MODEL_NOTES}
+# 自选外部 GGUF 的提示（标签 → 提醒文字）
+_CUSTOM_MODEL_NOTES = {
+    _CUSTOM_CASR_LABEL: "主模型与时间轴对齐器自选本地 GGUF 文件（原位加载、不下载）；"
+                        "架构须为 CrispASR 已支持的 Qwen3-ASR / Cohere Transcribe 2 / "
+                        "FireRedASR2-AED 或其微调版。微调模型若原生输出繁体等非简体文字，"
+                        "请把对齐器设为「不使用」，否则字级时间轴会出乱码。",
+}
+# 模型标签 → 提醒文字（Cohere + FireRedASR2 + 自选 GGUF 提示）
+_MODEL_NOTES = {**_COHERE_MODEL_NOTES, **_FIRERED_MODEL_NOTES, **_CUSTOM_MODEL_NOTES}
 
 # 识别语言：crispasr 使用的常用语言清单（OpenVINO 改用 processor 的）
 _COMMON_LANGS = [
@@ -150,6 +166,10 @@ def _cohere2_dl(crisp_model: str):
             lambda d, quant, progress_cb=None: download_cohere2_gguf(
                 d, m, quant, progress_cb=progress_cb))
 
+
+# 自选外部 GGUF 的 crisp_model 值（issue #12；后端由设置 crisp_custom_backend 指定，
+# 文件与对齐器路径见 webview_backend._custom_model_info）。
+_CUSTOM_CASR_MODELS = ("custom",)
 
 # FireRedASR2 系的 crisp_model 值（--backend firered-asr，见 downloader）。
 _FIRERED_CASR_MODELS = ("firered2",)

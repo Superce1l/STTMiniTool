@@ -211,7 +211,7 @@ class TestLegacyWhisperMigration(_BackendCase):
         from model_catalog import _MODEL_CATALOG
         labels = [e[1] for e in _MODEL_CATALOG]
         self.assertFalse([l for l in labels if "Whisper" in l], labels)
-        self.assertEqual(len(_MODEL_CATALOG), 16)
+        self.assertEqual(len(_MODEL_CATALOG), 17)     # 16 个目录模型 + 自选外部 GGUF（issue #12）
         cores = {e[0] for e in _MODEL_CATALOG if e[2] == "crispasr"}
         self.assertEqual(cores, {"CrispASR"})
         # 没有任何目录项还指向 crisp_model="whisper"
